@@ -2,7 +2,7 @@
 source: tests/solver.rs
 expression: error
 ---
-The following packages are incompatible
+The following packages are incompatible because they require conflicting versions of c
 ├─ c >=101, <104 can be installed with any of the following options:
 │  └─ c 101
 └─ a * cannot be installed because there are no viable options:
@@ -10,4 +10,4 @@ The following packages are incompatible
       └─ b *, which cannot be installed because there are no viable options:
          └─ b 42 | 100 would require
             └─ c >=0, <100, which cannot be installed because there are no viable options:
-               └─ c 99, which conflicts with the versions reported above.
+               └─ c 99, which conflicts with c 101 reported above.

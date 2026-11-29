@@ -600,6 +600,22 @@ fn test_unsat_constrains() {
 }
 
 #[test]
+fn test_unsat_shared_dependency_reported_once() {
+    // Modeled on prefix-dev/resolvo#252: two builds of hdf5 reach the same
+    // libgfortran candidate, once directly and once through mpich.
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("hdf5", 2, vec!["mpich", "libgfortran5 13..20"]),
+        ("hdf5", 1, vec!["libgfortran 5", "libgfortran5 13..20"]),
+        ("mpich", 1, vec!["libgfortran 5"]),
+        ("libgfortran", 5, vec![]),
+    ]);
+    provider.add_package("libgfortran5", 15.into(), &[], &["libgfortran 15..16"]);
+    provider.add_package("libgfortran5", 14.into(), &[], &["libgfortran 14..15"]);
+    let error = solve_unsat(provider, &["hdf5"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 #[tracing_test::traced_test]
 fn test_unsat_constrains_2() {
     let mut provider = BundleBoxProvider::from_packages(&[

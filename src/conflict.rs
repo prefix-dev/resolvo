@@ -612,6 +612,19 @@ impl<S: SolverId> ConflictGraph<S> {
     ) -> HashMap<S, Rc<MergedConflictNode<S>>> {
         let graph = &self.graph;
 
+        // Candidates only merge when their edges carry the same requirement or
+        // the same `constrains` version set, so a merged line never reports a
+        // constraint that only some of its candidates have.
+        let merge_key = |edge: &ConflictEdge<S>| {
+            let constrains = match edge {
+                ConflictEdge::Conflict(ConflictCause::Constrains(version_set_id)) => {
+                    Some(*version_set_id)
+                }
+                _ => None,
+            };
+            (edge.try_requires(), constrains)
+        };
+
         // Gather information about nodes that can be merged
         let mut maybe_merge = HashMap::default();
         for node_id in graph.node_indices() {
@@ -626,12 +639,12 @@ impl<S: SolverId> ConflictGraph<S> {
             // distinct requirement is reported to the user (conda/rattler#2476).
             let predecessors: Vec<_> = graph
                 .edges_directed(node_id, Direction::Incoming)
-                .map(|e| (e.weight().try_requires(), e.source()))
+                .map(|e| (merge_key(e.weight()), e.source()))
                 .sorted_unstable()
                 .collect();
             let successors: Vec<_> = graph
                 .edges(node_id)
-                .map(|e| (e.weight().try_requires(), e.target()))
+                .map(|e| (merge_key(e.weight()), e.target()))
                 .sorted_unstable()
                 .collect();
 
@@ -877,6 +890,46 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         })
     }
 
+    /// Names of the packages whose versions the conflict is about: the
+    /// packages of which two versions would be needed, and the packages whose
+    /// candidates are ruled out by a `constrains`. Locks are reported on their
+    /// own line, so they are left out here.
+    fn conflicting_names(&self) -> Vec<String> {
+        let graph = &self.graph.graph;
+        let mut names = graph
+            .edge_references()
+            .flat_map(|e| match e.weight() {
+                ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) => {
+                    vec![graph[e.source()].solvable(), graph[e.target()].solvable()]
+                }
+                ConflictEdge::Conflict(ConflictCause::Constrains(_)) => {
+                    vec![graph[e.target()].solvable()]
+                }
+                _ => Vec::new(),
+            })
+            .flatten()
+            .map(|s| {
+                self.interner
+                    .display_name(self.interner.solvable_name(s))
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// The installable candidates reported in the tree that have the same
+    /// name as `solvable_id`, i.e. the versions it cannot be installed next to.
+    fn installable_with_same_name(&self, solvable_id: I::SolvableId) -> Vec<I::SolvableId> {
+        let name = self.interner.solvable_name(solvable_id);
+        self.installable_set
+            .iter()
+            .filter_map(|&nx| self.graph.graph[nx].solvable())
+            .filter(|&s| s != solvable_id && self.interner.solvable_name(s) == name)
+            .collect()
+    }
+
     fn fmt_graph(
         &self,
         f: &mut Formatter<'_>,
@@ -939,7 +992,31 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     let target_nx = graph.edge_endpoints(edges[0]).unwrap().1;
                     let missing =
                         edges.len() == 1 && graph[target_nx] == ConflictNode::UnresolvedDependency;
-                    if missing {
+                    // When every candidate that would be listed was already
+                    // explained earlier in the tree, refer back to it instead
+                    // of printing an empty or repeated subtree.
+                    let mut listed = edges
+                        .iter()
+                        .map(|&e| graph.edge_endpoints(e).unwrap().1)
+                        .filter(|nx| !installable || installable_nodes.contains(nx))
+                        .peekable();
+                    let explained_above = listed.peek().is_some()
+                        && listed.all(|nx| {
+                            graph[nx]
+                                .solvable()
+                                .is_some_and(|s| reported.contains(&SolvableIdOrRoot::from(s)))
+                        });
+                    if !missing && explained_above {
+                        let state = if installable { "can" } else { "cannot" };
+                        if top_level {
+                            writeln!(f, "{indent}{req} {state} be installed (as reported above)")?;
+                        } else {
+                            writeln!(
+                                f,
+                                "{indent}{req}, which {state} be installed (as reported above)"
+                            )?;
+                        }
+                    } else if missing {
                         // No candidates for requirement
                         if top_level {
                             writeln!(f, "{indent}No candidates were found for {req}.")?;
@@ -1063,7 +1140,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                 DisplayOp::Candidate(candidate) => {
                     let solvable_id = graph[candidate].solvable_or_root();
 
-                    if reported.contains(&solvable_id) {
+                    if !reported.insert(solvable_id) {
                         continue;
                     }
 
@@ -1115,10 +1192,22 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     } else if is_leaf {
                         writeln!(f, "{indent}{version}")?;
                     } else if already_installed {
-                        writeln!(
-                            f,
-                            "{indent}{version}, which conflicts with the versions reported above."
-                        )?;
+                        let others = solvable_id
+                            .solvable()
+                            .map(|s| self.installable_with_same_name(s))
+                            .unwrap_or_default();
+                        if others.is_empty() {
+                            writeln!(
+                                f,
+                                "{indent}{version}, which conflicts with the versions reported above."
+                            )?;
+                        } else {
+                            writeln!(
+                                f,
+                                "{indent}{version}, which conflicts with {} reported above.",
+                                self.interner.display_merged_solvables(&others)
+                            )?;
+                        }
                     } else if constrains_conflict {
                         let mut version_sets = graph
                             .edges(candidate)
@@ -1144,10 +1233,29 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                                 indenter.set_last();
                             }
                             let indent = indenter.get_indent();
-                            writeln!(
-                                f,
-                                "{indent}{name} {version_set}, which conflicts with any installable versions previously reported",
-                            )?;
+                            // The candidates this constraint rules out.
+                            let excluded: Vec<_> = graph
+                                .edges(candidate)
+                                .filter(|e| {
+                                    e.weight()
+                                        == &ConflictEdge::Conflict(ConflictCause::Constrains(
+                                            version_set_id,
+                                        ))
+                                })
+                                .filter_map(|e| graph[e.target()].solvable())
+                                .collect();
+                            if excluded.is_empty() {
+                                writeln!(
+                                    f,
+                                    "{indent}{name} {version_set}, which conflicts with any installable versions previously reported",
+                                )?;
+                            } else {
+                                writeln!(
+                                    f,
+                                    "{indent}{name} {version_set}, which conflicts with {} reported above",
+                                    self.interner.display_merged_solvables(&excluded)
+                                )?;
+                            }
                         }
                     } else {
                         writeln!(f, "{indent}{version} would require",)?;
@@ -1200,7 +1308,19 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
         }
 
         if !top_level_conflicts.is_empty() {
-            writeln!(f, "The following packages are incompatible")?;
+            let names = self.conflicting_names();
+            match names.as_slice() {
+                [] => writeln!(f, "The following packages are incompatible")?,
+                [name] => writeln!(
+                    f,
+                    "The following packages are incompatible because they require conflicting versions of {name}"
+                )?,
+                [rest @ .., last] => writeln!(
+                    f,
+                    "The following packages are incompatible because they require conflicting versions of {} and {last}",
+                    rest.join(", ")
+                )?,
+            }
             self.fmt_graph(f, &top_level_conflicts, true)?;
 
             // Conflicts caused by locked dependencies. Every `Lock` clause
