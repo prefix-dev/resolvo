@@ -451,7 +451,8 @@ fn test_unsat_locked_solvable_is_excluded() {
     insta::assert_snapshot!(solve_snapshot(provider, &["c"]), @r"
     The following packages are incompatible
     └─ c * can be installed with any of the following options:
-       └─ c 2 | 3 | 4
+       ├─ c 2 | 3 | 4
+       └─ c 1 is excluded because it is not available locally
     └─ c 1 is locked, but it is excluded because it is not available locally
     ");
 }

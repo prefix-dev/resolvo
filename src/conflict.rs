@@ -1044,8 +1044,25 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         // has to change (see prefix-dev/resolvo#252). The
                         // stack prints the last child first, so installable
                         // options are sorted to the end to be shown first.
+                        // An option whose only problem is that another
+                        // version of the same package is installed adds
+                        // nothing next to that version, so it is left out.
+                        let only_forbids_multiple = |nx: NodeIndex| {
+                            let mut out = graph.edges(nx).peekable();
+                            out.peek().is_some()
+                                && out.all(|e| {
+                                    e.weight()
+                                        == &ConflictEdge::Conflict(
+                                            ConflictCause::ForbidMultipleInstances,
+                                        )
+                                })
+                        };
                         let children: Vec<_> = edges
                             .iter()
+                            .filter(|&&e| {
+                                let nx = graph.edge_endpoints(e).unwrap().1;
+                                installable_nodes.contains(&nx) || !only_forbids_multiple(nx)
+                            })
                             .sorted_by_key(|&&e| {
                                 installable_nodes.contains(&graph.edge_endpoints(e).unwrap().1)
                             })
