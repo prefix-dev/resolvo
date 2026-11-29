@@ -11,3 +11,5 @@ The following packages are incompatible because they require conflicting version
    └─ kmod-b 1 would require
       └─ kernel >=3, <4, which cannot be installed because there are no viable options:
          └─ kernel 3, which conflicts with kernel 1 reported above.
+The conflict comes from these requested packages:
+└─ kmod-b * conflicts with kmod-a *

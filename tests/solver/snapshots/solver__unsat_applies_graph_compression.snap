@@ -11,3 +11,5 @@ The following packages are incompatible because they require conflicting version
          └─ b 42 | 100 would require
             └─ c >=0, <100, which cannot be installed because there are no viable options:
                └─ c 99, which conflicts with c 101 reported above.
+The conflict comes from these requested packages:
+└─ a * conflicts with c >=101, <104

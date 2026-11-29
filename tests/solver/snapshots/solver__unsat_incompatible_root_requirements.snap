@@ -8,3 +8,5 @@ The following packages are incompatible because they require conflicting version
 │  └─ a 5
 └─ a >=0, <4 cannot be installed because there are no viable options:
    └─ a 2, which conflicts with a 5 reported above.
+The conflict comes from these requested packages:
+└─ a >=0, <4 conflicts with a >=5, <10

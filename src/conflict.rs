@@ -54,7 +54,10 @@ impl Conflict {
 
         let root_node = Self::add_node(&mut graph, &mut nodes, SolvableIdOrRoot::root());
         let unresolved_node = graph.add_node(ConflictNode::UnresolvedDependency);
-        let mut last_node_by_name: HashMap<D::NameId, NodeIndex> = HashMap::default();
+        // Candidates of each name that take part in a "forbid multiple
+        // instances" conflict, in clause order. Edges are added after all
+        // clauses are known, so the blame does not depend on clause order.
+        let mut forbid_groups: HashMap<D::NameId, Vec<NodeIndex>> = HashMap::default();
 
         // The shared constrains encoding splits each (parent, excluded
         // candidate) pair over two clauses linked by an auxiliary variable.
@@ -252,13 +255,9 @@ impl Conflict {
                         unreachable!("expected only forbid variables")
                     };
 
-                    let previous_node = last_node_by_name.insert(name, node1_id);
-                    if let Some(previous_node) = previous_node {
-                        graph.add_edge(
-                            previous_node,
-                            node1_id,
-                            ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances),
-                        );
+                    let group = forbid_groups.entry(name).or_default();
+                    if !group.contains(&node1_id) {
+                        group.push(node1_id);
                     }
                 }
                 &Clause::Constrains(package_id, dep_id, version_set_id) => {
@@ -351,6 +350,29 @@ impl Conflict {
             }
         }
 
+        // Of the versions that cannot be installed together, the one closest
+        // to the root is kept and the others are blamed: the version the user
+        // asked for most directly is the fixed point of the explanation, and
+        // the report shows the chain of dependencies that clashes with it.
+        // Ties keep the latest candidate in clause order.
+        let depth = Self::requires_depths(&graph, root_node);
+        for group in forbid_groups.into_values() {
+            let Some(&kept) = group
+                .iter()
+                .rev()
+                .min_by_key(|nx| depth.get(nx).copied().unwrap_or(usize::MAX))
+            else {
+                continue;
+            };
+            for &blamed in group.iter().filter(|&&nx| nx != kept) {
+                graph.add_edge(
+                    blamed,
+                    kept,
+                    ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances),
+                );
+            }
+        }
+
         let unresolved_node = if graph
             .edges_directed(unresolved_node, Direction::Incoming)
             .next()
@@ -375,6 +397,28 @@ impl Conflict {
             root_node,
             unresolved_node,
         }
+    }
+
+    /// Distance of each node from the root, following requirements only.
+    fn requires_depths<S>(
+        graph: &DiGraph<ConflictNode<S>, ConflictEdge<S>>,
+        root: NodeIndex,
+    ) -> HashMap<NodeIndex, usize> {
+        let mut depth = HashMap::default();
+        depth.insert(root, 0);
+        let mut queue = std::collections::VecDeque::from([root]);
+        while let Some(nx) = queue.pop_front() {
+            let next = depth[&nx] + 1;
+            for e in graph.edges(nx) {
+                if matches!(e.weight(), ConflictEdge::Requires(_))
+                    && !depth.contains_key(&e.target())
+                {
+                    depth.insert(e.target(), next);
+                    queue.push_back(e.target());
+                }
+            }
+        }
+        depth
     }
 
     fn add_node<S: SolverId>(
@@ -972,6 +1016,113 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             .collect()
     }
 
+    /// Writes which of the requested packages conflict with each other, the
+    /// conclusion PubGrub ends with: the tree shows how, this names the
+    /// requirements the user can change. A conflict links two requirements
+    /// when its blamed side is reached from one and the version it clashes
+    /// with from the other.
+    fn fmt_requested_conflicts(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let graph = &self.graph.graph;
+
+        // The nodes each requested requirement brings in, in request order.
+        let mut requested: Vec<(Requirement, HashSet<NodeIndex>)> = Vec::new();
+        for e in graph
+            .edges(self.graph.root_node)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let Some(requirement) = e.weight().try_requires() else {
+                continue;
+            };
+            let reach = match requested.iter_mut().find(|(r, _)| *r == requirement) {
+                Some((_, reach)) => reach,
+                None => {
+                    requested.push((requirement, HashSet::new()));
+                    &mut requested.last_mut().unwrap().1
+                }
+            };
+            let mut stack = vec![e.target()];
+            while let Some(nx) = stack.pop() {
+                if reach.insert(nx) {
+                    stack.extend(
+                        graph
+                            .edges(nx)
+                            .filter(|e| e.weight().try_requires().is_some())
+                            .map(|e| e.target()),
+                    );
+                }
+            }
+        }
+
+        // For each blamed requirement, the requirements it conflicts with.
+        let mut conflicts: Vec<(usize, Vec<usize>)> = Vec::new();
+        for e in graph.edge_references() {
+            if !matches!(
+                e.weight(),
+                ConflictEdge::Conflict(
+                    ConflictCause::ForbidMultipleInstances | ConflictCause::Constrains(_)
+                )
+            ) || e.source() == self.graph.root_node
+            {
+                continue;
+            }
+            for (blamed, (_, from)) in requested.iter().enumerate() {
+                if !from.contains(&e.source()) {
+                    continue;
+                }
+                for (other, (_, to)) in requested.iter().enumerate() {
+                    if other == blamed || !to.contains(&e.target()) {
+                        continue;
+                    }
+                    // Report each pair once, under whichever side was blamed
+                    // first.
+                    if conflicts
+                        .iter()
+                        .any(|(b, others)| *b == other && others.contains(&blamed))
+                    {
+                        continue;
+                    }
+                    match conflicts.iter_mut().find(|(b, _)| *b == blamed) {
+                        Some((_, others)) if others.contains(&other) => {}
+                        Some((_, others)) => others.push(other),
+                        None => conflicts.push((blamed, vec![other])),
+                    }
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        conflicts.sort();
+
+        let display = |i: usize| requested[i].0.display(self.interner).to_string();
+        writeln!(f, "The conflict comes from these requested packages:")?;
+        let indenter = Indenter::new(true);
+        let mut lines = conflicts.into_iter().peekable();
+        while let Some((blamed, mut others)) = lines.next() {
+            others.sort();
+            let others = others.into_iter().map(display).collect::<Vec<_>>();
+            let others = match others.as_slice() {
+                [rest @ .., last] if !rest.is_empty() => {
+                    format!("{} and {last}", rest.join(", "))
+                }
+                _ => others.join(""),
+            };
+            let indenter = indenter.push_level_with_order(match lines.peek() {
+                Some(_) => ChildOrder::HasRemainingSiblings,
+                None => ChildOrder::Last,
+            });
+            writeln!(
+                f,
+                "{}{} conflicts with {others}",
+                indenter.get_indent(),
+                display(blamed)
+            )?;
+        }
+        Ok(())
+    }
+
     fn fmt_graph(
         &self,
         f: &mut Formatter<'_>,
@@ -1469,6 +1620,8 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
                 });
                 writeln!(f, "{}{line}", indenter.get_indent())?;
             }
+
+            self.fmt_requested_conflicts(f)?;
         }
 
         Ok(())

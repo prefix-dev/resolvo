@@ -10,3 +10,5 @@ The following packages are incompatible because they require conflicting version
 └─ a * cannot be installed because there are no viable options:
    └─ a 1 would constrain
       └─ b >=2, <100, which conflicts with b 1 reported above
+The conflict comes from these requested packages:
+└─ a * conflicts with x *

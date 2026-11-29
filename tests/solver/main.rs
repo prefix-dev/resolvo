@@ -643,6 +643,32 @@ fn test_unsat_names_every_root_requirement_involved() {
 }
 
 #[test]
+fn test_unsat_blames_transitive_side() {
+    // The directly requested `b` stays the fixed point of the explanation and
+    // the versions that `a` needs through `c` are blamed, whatever the order
+    // of the specs. Before, swapping the specs blamed the user's `b 0..3`.
+    let provider = || {
+        BundleBoxProvider::from_packages(&[
+            ("a", 2, vec!["c"]),
+            ("a", 1, vec!["c"]),
+            ("c", 2, vec!["b 5..10"]),
+            ("c", 1, vec!["b 6..10"]),
+            ("b", 1, vec![]),
+            ("b", 2, vec![]),
+            ("b", 5, vec![]),
+            ("b", 6, vec![]),
+        ])
+    };
+    let first = solve_unsat(provider(), &["a", "b 0..3"]);
+    let second = solve_unsat(provider(), &["b 0..3", "a"]);
+    for error in [&first, &second] {
+        assert!(error.contains("b 5, which conflicts with b 1"), "{error}");
+        assert!(error.contains("b 6, which conflicts with b 1"), "{error}");
+        assert!(!error.contains("b 1, which conflicts"), "{error}");
+    }
+}
+
+#[test]
 #[tracing_test::traced_test]
 fn test_unsat_constrains_2() {
     let mut provider = BundleBoxProvider::from_packages(&[

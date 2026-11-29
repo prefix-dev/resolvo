@@ -19,3 +19,5 @@ The following packages are incompatible because they require conflicting version
          └─ dropdown 1 would require
             └─ intl >=3, <4, which cannot be installed because there are no viable options:
                └─ intl 3, which conflicts with intl 5 reported above.
+The conflict comes from these requested packages:
+└─ menu * conflicts with icons >=1, <2 and intl >=5, <6
