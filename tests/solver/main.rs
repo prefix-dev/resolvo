@@ -616,6 +616,32 @@ fn test_unsat_shared_dependency_reported_once() {
 }
 
 #[test]
+fn test_unsat_names_every_root_requirement_involved() {
+    // Shape of prefix-dev/resolvo#252: the user pins libhwloc, and the only
+    // mpich build that avoids the old libgfortran needs a newer libhwloc. The
+    // problem is solvable without the libhwloc pin, so the report must
+    // mention it.
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("hdf5", 2, vec!["mpich", "libgfortran5 151..1000"]),
+        ("hdf5", 1, vec!["libgfortran 5..6"]),
+        ("mpich", 4, vec!["libhwloc 212..213"]),
+        ("mpich", 3, vec!["libgfortran 5..6"]),
+        ("libgfortran", 5, vec![]),
+        ("libgfortran", 143, vec![]),
+        ("libgfortran", 151, vec![]),
+        ("libhwloc", 211, vec![]),
+        ("libhwloc", 212, vec![]),
+    ]);
+    provider.add_package("libgfortran5", 151.into(), &[], &["libgfortran 151..152"]);
+    provider.add_package("libgfortran5", 143.into(), &[], &["libgfortran 143..144"]);
+    let error = solve_unsat(
+        provider,
+        &["hdf5", "libhwloc 211..212", "libgfortran5 143..1000"],
+    );
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 #[tracing_test::traced_test]
 fn test_unsat_constrains_2() {
     let mut provider = BundleBoxProvider::from_packages(&[

@@ -1,0 +1,24 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of libgfortran and libhwloc
+├─ hdf5 * can be installed with any of the following options:
+│  ├─ hdf5 1 would require
+│  │  └─ libgfortran >=5, <6, which can be installed with any of the following options:
+│  │     └─ libgfortran 5
+│  └─ hdf5 2 would require
+│     ├─ mpich *, which can be installed with any of the following options:
+│     │  ├─ mpich 3 would require
+│     │  │  └─ libgfortran >=5, <6, which can be installed (as reported above)
+│     │  └─ mpich 4 would require
+│     │     └─ libhwloc >=212, <213, which cannot be installed because there are no viable options:
+│     │        └─ libhwloc 212, which conflicts with libhwloc 211.
+│     └─ libgfortran5 >=151, <1000, which cannot be installed because there are no viable options:
+│        └─ libgfortran5 151 would constrain
+│           └─ libgfortran >=151, <152, which conflicts with libgfortran 5 reported above
+├─ libhwloc >=211, <212 can be installed with any of the following options:
+│  └─ libhwloc 211
+└─ libgfortran5 >=143, <1000 cannot be installed because there are no viable options:
+   └─ libgfortran5 143 would constrain
+      └─ libgfortran >=143, <144, which conflicts with libgfortran 5 reported above

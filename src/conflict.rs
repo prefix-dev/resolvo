@@ -939,6 +939,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         pub enum DisplayOp {
             Requirement(Requirement, Vec<EdgeIndex>),
             Candidate(NodeIndex),
+            /// A `constrains` of the candidate node on the version set; the
+            /// flag is set when it is listed next to requirements.
+            Constraint(NodeIndex, VersionSetId, bool),
         }
 
         let graph = &self.graph.graph;
@@ -998,7 +1001,6 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     let mut listed = edges
                         .iter()
                         .map(|&e| graph.edge_endpoints(e).unwrap().1)
-                        .filter(|nx| !installable || installable_nodes.contains(nx))
                         .peekable();
                     let explained_above = listed.peek().is_some()
                         && listed.all(|nx| {
@@ -1037,9 +1039,14 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             )?;
                         }
 
+                        // List every option, not only the installable ones:
+                        // why the other options fail is often what the user
+                        // has to change (see prefix-dev/resolvo#252). The
+                        // stack prints the last child first, so installable
+                        // options are sorted to the end to be shown first.
                         let children: Vec<_> = edges
                             .iter()
-                            .filter(|&&e| {
+                            .sorted_by_key(|&&e| {
                                 installable_nodes.contains(&graph.edge_endpoints(e).unwrap().1)
                             })
                             .map(|&e| {
@@ -1137,6 +1144,41 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         stack.extend(deduplicated_children);
                     }
                 }
+                DisplayOp::Constraint(candidate, version_set_id, with_requirements) => {
+                    let name = self
+                        .interner
+                        .display_name(self.interner.version_set_name(version_set_id));
+                    let version_set = self.interner.display_version_set(version_set_id);
+                    let prefix = if with_requirements {
+                        "and constrain "
+                    } else {
+                        ""
+                    };
+                    // The candidates this constraint rules out.
+                    let excluded: Vec<_> = graph
+                        .edges(candidate)
+                        .filter(|e| {
+                            e.weight()
+                                == &ConflictEdge::Conflict(ConflictCause::Constrains(
+                                    version_set_id,
+                                ))
+                        })
+                        .filter_map(|e| graph[e.target()].solvable())
+                        .collect();
+                    if excluded.is_empty() {
+                        writeln!(
+                            f,
+                            "{indent}{prefix}{name} {version_set}, which conflicts with any installable versions previously reported",
+                        )?;
+                    } else {
+                        writeln!(
+                            f,
+                            "{indent}{prefix}{name} {version_set}, which conflicts with {}{}",
+                            self.interner.display_merged_solvables(&excluded),
+                            reported_above(&excluded, &reported)
+                        )?;
+                    }
+                }
                 DisplayOp::Candidate(candidate) => {
                     let solvable_id = graph[candidate].solvable_or_root();
 
@@ -1175,12 +1217,6 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         e.weight()
                             == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
                     });
-                    let constrains_conflict = graph.edges(candidate).any(|e| {
-                        matches!(
-                            e.weight(),
-                            ConflictEdge::Conflict(ConflictCause::Constrains(_))
-                        )
-                    });
                     let is_leaf = graph.edges(candidate).next().is_none();
 
                     if let Some(excluded_reason) = excluded {
@@ -1204,94 +1240,91 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         } else {
                             writeln!(
                                 f,
-                                "{indent}{version}, which conflicts with {} reported above.",
-                                self.interner.display_merged_solvables(&others)
+                                "{indent}{version}, which conflicts with {}{}.",
+                                self.interner.display_merged_solvables(&others),
+                                reported_above(&others, &reported)
                             )?;
                         }
-                    } else if constrains_conflict {
-                        let mut version_sets = graph
+                    } else {
+                        // A candidate can both require packages and constrain
+                        // others; show both so a constraint is never reported
+                        // without the requirement that brought its target in.
+                        let has_requires = graph
                             .edges(candidate)
-                            .flat_map(|e| match e.weight() {
+                            .any(|e| e.weight().try_requires().is_some());
+                        let constraints = graph
+                            .edges(candidate)
+                            .filter_map(|e| match e.weight() {
                                 ConflictEdge::Conflict(ConflictCause::Constrains(
                                     version_set_id,
-                                )) => Some(version_set_id),
+                                )) => Some(*version_set_id),
                                 _ => None,
                             })
-                            .dedup()
-                            .peekable();
-
-                        writeln!(f, "{indent}{version} would constrain",)?;
-
-                        let mut indenter = indenter.push_level();
-                        while let Some(&version_set_id) = version_sets.next() {
-                            let name = self
-                                .interner
-                                .display_name(self.interner.version_set_name(version_set_id));
-                            let version_set = self.interner.display_version_set(version_set_id);
-
-                            if version_sets.peek().is_none() {
-                                indenter.set_last();
-                            }
-                            let indent = indenter.get_indent();
-                            // The candidates this constraint rules out.
-                            let excluded: Vec<_> = graph
-                                .edges(candidate)
-                                .filter(|e| {
-                                    e.weight()
-                                        == &ConflictEdge::Conflict(ConflictCause::Constrains(
-                                            version_set_id,
-                                        ))
-                                })
-                                .filter_map(|e| graph[e.target()].solvable())
-                                .collect();
-                            if excluded.is_empty() {
-                                writeln!(
-                                    f,
-                                    "{indent}{name} {version_set}, which conflicts with any installable versions previously reported",
-                                )?;
-                            } else {
-                                writeln!(
-                                    f,
-                                    "{indent}{name} {version_set}, which conflicts with {} reported above",
-                                    self.interner.display_merged_solvables(&excluded)
-                                )?;
-                            }
-                        }
-                    } else {
-                        writeln!(f, "{indent}{version} would require",)?;
-                        let mut requirements = graph
+                            .unique()
+                            .map(|version_set_id| {
+                                (
+                                    DisplayOp::Constraint(candidate, version_set_id, has_requires),
+                                    indenter.push_level(),
+                                )
+                            });
+                        let requirements = graph
                             .edges(candidate)
-                            .chunk_by(|e| e.weight().requires())
+                            .filter_map(|e| e.weight().try_requires().map(|r| (r, e.id())))
+                            .chunk_by(|(requirement, _)| *requirement)
                             .into_iter()
-                            .map(|(version_set_id, group)| {
-                                let edges: Vec<_> = group.map(|e| e.id()).collect();
-                                (version_set_id, edges)
+                            .map(|(requirement, group)| {
+                                let edges: Vec<_> = group.map(|(_, e)| e).collect();
+                                (requirement, edges)
                             })
-                            .sorted_by_key(|(_version_set_id, edges)| {
+                            .sorted_by_key(|(_requirement, edges)| {
                                 edges.iter().any(|&edge| {
                                     installable_nodes
                                         .contains(&graph.edge_endpoints(edge).unwrap().1)
                                 })
                             })
-                            .map(|(version_set_id, edges)| {
+                            .map(|(requirement, edges)| {
                                 (
-                                    DisplayOp::Requirement(version_set_id, edges),
+                                    DisplayOp::Requirement(requirement, edges),
                                     indenter.push_level(),
                                 )
-                            })
-                            .collect::<Vec<_>>();
+                            });
 
-                        if !requirements.is_empty() {
-                            requirements[0].1.set_last();
+                        if has_requires {
+                            writeln!(f, "{indent}{version} would require")?;
+                        } else {
+                            writeln!(f, "{indent}{version} would constrain")?;
                         }
 
-                        stack.extend(requirements);
+                        // The stack prints the last element first: constraints
+                        // go first in the vector so they print after the
+                        // requirements.
+                        let mut children: Vec<_> = constraints.chain(requirements).collect();
+                        if !children.is_empty() {
+                            children[0].1.set_last();
+                        }
+                        stack.extend(children);
                     }
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+/// " reported above" when every solvable was already printed in the tree, so
+/// a back reference never points at a line that comes later.
+fn reported_above<S: SolverId>(
+    solvables: &[S],
+    reported: &HashSet<SolvableIdOrRoot<S>>,
+) -> &'static str {
+    if solvables
+        .iter()
+        .all(|&s| reported.contains(&SolvableIdOrRoot::from(s)))
+    {
+        " reported above"
+    } else {
+        ""
     }
 }
 
