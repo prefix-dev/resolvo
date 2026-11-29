@@ -857,6 +857,9 @@ pub struct DisplayUnsat<'i, I: Interner> {
     merged_candidates: HashMap<I::SolvableId, Rc<MergedConflictNode<I::SolvableId>>>,
     installable_set: HashSet<NodeIndex>,
     missing_set: HashSet<NodeIndex>,
+    /// Solvables whose group displays the same as another group of the
+    /// conflict, so their lines need the detailed display.
+    ambiguous: HashSet<I::SolvableId>,
     interner: &'i I,
 }
 
@@ -866,12 +869,51 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let installable_set = graph.get_installable_set();
         let missing_set = graph.get_missing_set();
 
+        // Group the displayed lines by their text; groups that share a text
+        // are different candidates that would otherwise look identical.
+        let mut by_text: HashMap<String, Vec<Vec<I::SolvableId>>> = HashMap::default();
+        let mut seen = HashSet::new();
+        for nx in graph.graph.node_indices() {
+            let Some(solvable_id) = graph.graph[nx].solvable() else {
+                continue;
+            };
+            let group = merged_candidates
+                .get(&solvable_id)
+                .map_or_else(|| vec![solvable_id], |merged| merged.ids.clone());
+            if !seen.insert(group[0]) {
+                continue;
+            }
+            let text = interner.display_merged_solvables(&group).to_string();
+            by_text.entry(text).or_default().push(group);
+        }
+        let ambiguous = by_text
+            .into_values()
+            .filter(|groups| groups.len() > 1)
+            .flatten()
+            .flatten()
+            .collect();
+
         Self {
             graph,
             merged_candidates,
             installable_set,
             missing_set,
+            ambiguous,
             interner,
+        }
+    }
+
+    /// Displays the solvables, with detail when one of them would otherwise
+    /// look the same as another candidate in the report.
+    fn display_solvables(&self, solvables: &[I::SolvableId]) -> String {
+        if solvables.iter().any(|s| self.ambiguous.contains(s)) {
+            self.interner
+                .display_merged_solvables_detailed(solvables)
+                .to_string()
+        } else {
+            self.interner
+                .display_merged_solvables(solvables)
+                .to_string()
         }
     }
 
@@ -1191,7 +1233,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         writeln!(
                             f,
                             "{indent}{prefix}{name} {version_set}, which conflicts with {}{}",
-                            self.interner.display_merged_solvables(&excluded),
+                            self.display_solvables(&excluded),
                             reported_above(&excluded, &reported)
                         )?;
                     }
@@ -1208,13 +1250,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         .and_then(|solvable_id| self.merged_candidates.get(&solvable_id))
                     {
                         reported.extend(merged.ids.iter().copied().map(SolvableIdOrRoot::from));
-                        self.interner
-                            .display_merged_solvables(&merged.ids)
-                            .to_string()
+                        self.display_solvables(&merged.ids)
                     } else if let Some(solvable_id) = solvable_id.solvable() {
-                        self.interner
-                            .display_merged_solvables(&[solvable_id])
-                            .to_string()
+                        self.display_solvables(&[solvable_id])
                     } else {
                         "<root>".to_string()
                     };
@@ -1258,7 +1296,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             writeln!(
                                 f,
                                 "{indent}{version}, which conflicts with {}{}.",
-                                self.interner.display_merged_solvables(&others),
+                                self.display_solvables(&others),
                                 reported_above(&others, &reported)
                             )?;
                         }

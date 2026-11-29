@@ -83,6 +83,17 @@ pub trait Interner {
         format!("{name} {versions}")
     }
 
+    /// Like [`Self::display_merged_solvables`], but with enough detail to tell
+    /// apart groups that it would display the same, such as the build strings
+    /// of conda packages. Conflict reports use it only for those groups, e.g.
+    /// to show that `mpi 1.0 openmpi` conflicts with `mpi 1.0 mpich`.
+    fn display_merged_solvables_detailed(
+        &self,
+        solvables: &[Self::SolvableId],
+    ) -> impl Display + '_ {
+        self.display_merged_solvables(solvables)
+    }
+
     /// Returns an object that can be used to display the given name in a
     /// user-friendly way.
     fn display_name(&self, name: Self::NameId) -> impl Display + '_;
