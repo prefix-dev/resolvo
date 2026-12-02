@@ -631,6 +631,36 @@ fn test_unsat_cyclic_dependencies() {
 }
 
 #[test]
+fn test_unsat_cycle_closed_by_constraint() {
+    // From a comment on prefix-dev/resolvo#314: a requires b and b requires a,
+    // so the report reaches a again below itself, and c rules out a with a
+    // constraint instead of a requirement.
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("a", 2.into(), &["b"], &[]);
+    provider.add_package("b", 4.into(), &["c", "a"], &[]);
+    provider.add_package("c", 4.into(), &[], &["a 0..1"]);
+    let error = solve_unsat(provider, &["a | b"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_shared_layers_reported_once() {
+    // From a comment on prefix-dev/resolvo#314: both packages of each layer
+    // require the next layer, so drawing a shared subtree for every branch
+    // that reaches it doubles the report with each layer.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("x0", 1, vec!["x1 | y1"]),
+        ("y0", 1, vec!["x1 | y1"]),
+        ("x1", 1, vec!["x2 | y2"]),
+        ("y1", 1, vec!["x2 | y2"]),
+        ("x2", 1, vec!["missing"]),
+        ("y2", 1, vec!["missing"]),
+    ]);
+    let error = solve_unsat(provider, &["x0 | y0"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_names_every_root_requirement_involved() {
     // Shape of prefix-dev/resolvo#252: the user pins libhwloc, and the only
     // mpich build that avoids the old libgfortran needs a newer libhwloc. The

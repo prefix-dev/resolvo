@@ -1,0 +1,17 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+x0 * | y0 * cannot be installed because there are no viable options:
+├─ x0 1 would require
+│  └─ x1 * | y1 *, which cannot be installed because there are no viable options:
+│     ├─ x1 1 would require
+│     │  └─ x2 * | y2 *, which cannot be installed because there are no viable options:
+│     │     ├─ x2 1 would require
+│     │     │  └─ missing *, for which no candidates were found.
+│     │     └─ y2 1 would require
+│     │        └─ missing *, for which no candidates were found.
+│     └─ y1 1 would require
+│        └─ x2 * | y2 *, which cannot be installed (as reported above)
+└─ y0 1 would require
+   └─ x1 * | y1 *, which cannot be installed (as reported above)
