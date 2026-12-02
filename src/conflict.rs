@@ -1164,12 +1164,32 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     let target_nx = graph.edge_endpoints(edges[0]).unwrap().1;
                     let missing =
                         edges.len() == 1 && graph[target_nx] == ConflictNode::UnresolvedDependency;
+                    // An option of an installable requirement whose only
+                    // problem is that another version of the same package is
+                    // installed adds nothing next to that version, so it is
+                    // not listed.
+                    let only_forbids_multiple = |nx: NodeIndex| {
+                        let mut out = graph.edges(nx).peekable();
+                        out.peek().is_some()
+                            && out.all(|e| {
+                                e.weight()
+                                    == &ConflictEdge::Conflict(
+                                        ConflictCause::ForbidMultipleInstances,
+                                    )
+                            })
+                    };
+                    let is_listed = |nx: &NodeIndex| {
+                        !installable
+                            || installable_nodes.contains(nx)
+                            || !only_forbids_multiple(*nx)
+                    };
                     // When every candidate that would be listed was already
                     // explained earlier in the tree, refer back to it instead
                     // of printing an empty or repeated subtree.
                     let mut listed = edges
                         .iter()
                         .map(|&e| graph.edge_endpoints(e).unwrap().1)
+                        .filter(is_listed)
                         .peekable();
                     let explained_above = listed.peek().is_some()
                         && listed.all(|nx| {
@@ -1213,25 +1233,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         // has to change (see prefix-dev/resolvo#252). The
                         // stack prints the last child first, so installable
                         // options are sorted to the end to be shown first.
-                        // An option whose only problem is that another
-                        // version of the same package is installed adds
-                        // nothing next to that version, so it is left out.
-                        let only_forbids_multiple = |nx: NodeIndex| {
-                            let mut out = graph.edges(nx).peekable();
-                            out.peek().is_some()
-                                && out.all(|e| {
-                                    e.weight()
-                                        == &ConflictEdge::Conflict(
-                                            ConflictCause::ForbidMultipleInstances,
-                                        )
-                                })
-                        };
                         let children: Vec<_> = edges
                             .iter()
-                            .filter(|&&e| {
-                                let nx = graph.edge_endpoints(e).unwrap().1;
-                                installable_nodes.contains(&nx) || !only_forbids_multiple(nx)
-                            })
+                            .filter(|&&e| is_listed(&graph.edge_endpoints(e).unwrap().1))
                             .sorted_by_key(|&&e| {
                                 installable_nodes.contains(&graph.edge_endpoints(e).unwrap().1)
                             })
@@ -1257,8 +1261,12 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
 
                             let merged = self.merged_candidates.get(&solvable_id);
 
-                            // Skip merged stuff that we have already seen
-                            if merged_and_seen.contains(&solvable_id) {
+                            // Skip merged stuff that we have already seen, and
+                            // candidates printed elsewhere in the tree, before
+                            // the last child is marked.
+                            if merged_and_seen.contains(&solvable_id)
+                                || reported.contains(&SolvableIdOrRoot::from(solvable_id))
+                            {
                                 continue;
                             }
 
@@ -1311,8 +1319,12 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             };
                             let merged = self.merged_candidates.get(&solvable_id);
 
-                            // Skip merged stuff that we have already seen
-                            if merged_and_seen.contains(&solvable_id) {
+                            // Skip merged stuff that we have already seen, and
+                            // candidates printed elsewhere in the tree, before
+                            // the last child is marked.
+                            if merged_and_seen.contains(&solvable_id)
+                                || reported.contains(&SolvableIdOrRoot::from(solvable_id))
+                            {
                                 continue;
                             }
 
@@ -1368,7 +1380,21 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                 DisplayOp::Candidate(candidate) => {
                     let solvable_id = graph[candidate].solvable_or_root();
 
+                    // A sibling's subtree printed this candidate after the
+                    // siblings were laid out. Refer back to it rather than
+                    // skipping the line, which would leave the branch open.
                     if !reported.insert(solvable_id) {
+                        if let Some(solvable_id) = solvable_id.solvable() {
+                            let ids = self
+                                .merged_candidates
+                                .get(&solvable_id)
+                                .map_or_else(|| vec![solvable_id], |merged| merged.ids.clone());
+                            writeln!(
+                                f,
+                                "{indent}{} (as reported above)",
+                                self.display_solvables(&ids)
+                            )?;
+                        }
                         continue;
                     }
 

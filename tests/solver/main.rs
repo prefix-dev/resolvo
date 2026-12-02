@@ -666,6 +666,21 @@ fn test_unsat_names_only_requirements_that_conflict() {
 }
 
 #[test]
+fn test_unsat_closes_branch_when_option_reported_above() {
+    // python 6 is explained under `x 2`, so of the options of `python 6..8`
+    // only python 7 is printed, and it must close the branch.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("python", 9, vec![]),
+        ("python", 7, vec![]),
+        ("python", 6, vec![]),
+        ("x", 2, vec!["python 6..7"]),
+        ("x", 1, vec!["python 6..8"]),
+    ]);
+    let error = solve_unsat(provider, &["x", "python 9..10"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_blames_transitive_side() {
     // The directly requested `b` stays the fixed point of the explanation and
     // the versions that `a` needs through `c` are blamed, whatever the order
