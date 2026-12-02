@@ -83,6 +83,17 @@ pub trait Interner {
         format!("{name} {versions}")
     }
 
+    /// Like [`Self::display_merged_solvables`], but with enough detail to tell
+    /// apart solvables that it displays the same, such as two builds of one
+    /// version. Conflict reports use it only for lines that would otherwise
+    /// look the same as another line, or as the line they conflict with.
+    fn display_merged_solvables_detailed(
+        &self,
+        solvables: &[Self::SolvableId],
+    ) -> impl Display + '_ {
+        self.display_merged_solvables(solvables)
+    }
+
     /// Returns an object that can be used to display the given name in a
     /// user-friendly way.
     fn display_name(&self, name: Self::NameId) -> impl Display + '_;

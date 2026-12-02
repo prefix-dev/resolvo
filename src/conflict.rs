@@ -54,7 +54,10 @@ impl Conflict {
 
         let root_node = Self::add_node(&mut graph, &mut nodes, SolvableIdOrRoot::root());
         let unresolved_node = graph.add_node(ConflictNode::UnresolvedDependency);
-        let mut last_node_by_name: HashMap<D::NameId, NodeIndex> = HashMap::default();
+        // Candidates of each name that take part in a "forbid multiple
+        // instances" conflict, in clause order. Edges are added after all
+        // clauses are known, so the blame does not depend on clause order.
+        let mut forbid_groups: HashMap<D::NameId, Vec<NodeIndex>> = HashMap::default();
 
         // The shared constrains encoding splits each (parent, excluded
         // candidate) pair over two clauses linked by an auxiliary variable.
@@ -252,13 +255,9 @@ impl Conflict {
                         unreachable!("expected only forbid variables")
                     };
 
-                    let previous_node = last_node_by_name.insert(name, node1_id);
-                    if let Some(previous_node) = previous_node {
-                        graph.add_edge(
-                            previous_node,
-                            node1_id,
-                            ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances),
-                        );
+                    let group = forbid_groups.entry(name).or_default();
+                    if !group.contains(&node1_id) {
+                        group.push(node1_id);
                     }
                 }
                 &Clause::Constrains(package_id, dep_id, version_set_id) => {
@@ -351,6 +350,68 @@ impl Conflict {
             }
         }
 
+        // Of the versions that cannot be installed together, the one closest
+        // to the root is kept and the others are blamed: the version the user
+        // asked for most directly is the fixed point of the explanation, and
+        // the report shows the chain of dependencies that clashes with it.
+        // Of equally close versions, the one the provider prefers is kept, so
+        // the blame does not depend on the order of the specs, together with
+        // the versions that satisfy the same requirements.
+        let depth = Self::requires_depths(&graph, root_node);
+        let depth_of = |nx: &NodeIndex| depth.get(nx).copied().unwrap_or(usize::MAX);
+        for group in forbid_groups.into_values() {
+            let Some(closest_depth) = group.iter().map(depth_of).min() else {
+                continue;
+            };
+            let mut closest: Vec<D::SolvableId> = group
+                .iter()
+                .filter(|nx| depth_of(nx) == closest_depth)
+                .filter_map(|&nx| graph[nx].solvable())
+                .collect();
+            solver.async_runtime.block_on(
+                solver
+                    .provider()
+                    .sort_candidates(&solver.cache, &mut closest),
+            );
+            let Some(kept) = closest
+                .first()
+                .and_then(|&solvable| nodes.get(&SolvableIdOrRoot::from(solvable)))
+                .copied()
+            else {
+                continue;
+            };
+            // The requirements that bring the kept version closest to the
+            // root. Every other version that satisfies all of them is just as
+            // much what the user asked for, so it is kept too instead of being
+            // reported as a conflict with the preferred one.
+            let shortest_requirements: Vec<_> = graph
+                .edges_directed(kept, Direction::Incoming)
+                .filter(|e| depth_of(&e.source()).checked_add(1) == Some(closest_depth))
+                .filter_map(|e| e.weight().try_requires().map(|r| (e.source(), r)))
+                .collect();
+            let satisfies_all = |nx: NodeIndex| {
+                shortest_requirements.iter().all(|&(parent, requirement)| {
+                    graph
+                        .edges_connecting(parent, nx)
+                        .any(|e| e.weight().try_requires() == Some(requirement))
+                })
+            };
+            let kept_versions: Vec<_> = group
+                .iter()
+                .copied()
+                .filter(|&nx| nx == kept || satisfies_all(nx))
+                .collect();
+            for &blamed in group.iter().filter(|nx| !kept_versions.contains(nx)) {
+                for &kept in &kept_versions {
+                    graph.add_edge(
+                        blamed,
+                        kept,
+                        ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances),
+                    );
+                }
+            }
+        }
+
         let unresolved_node = if graph
             .edges_directed(unresolved_node, Direction::Incoming)
             .next()
@@ -375,6 +436,28 @@ impl Conflict {
             root_node,
             unresolved_node,
         }
+    }
+
+    /// Distance of each node from the root, following requirements only.
+    fn requires_depths<S>(
+        graph: &DiGraph<ConflictNode<S>, ConflictEdge<S>>,
+        root: NodeIndex,
+    ) -> HashMap<NodeIndex, usize> {
+        let mut depth = HashMap::default();
+        depth.insert(root, 0);
+        let mut queue = std::collections::VecDeque::from([root]);
+        while let Some(nx) = queue.pop_front() {
+            let next = depth[&nx] + 1;
+            for e in graph.edges(nx) {
+                if matches!(e.weight(), ConflictEdge::Requires(_))
+                    && !depth.contains_key(&e.target())
+                {
+                    depth.insert(e.target(), next);
+                    queue.push_back(e.target());
+                }
+            }
+        }
+        depth
     }
 
     fn add_node<S: SolverId>(
@@ -612,6 +695,19 @@ impl<S: SolverId> ConflictGraph<S> {
     ) -> HashMap<S, Rc<MergedConflictNode<S>>> {
         let graph = &self.graph;
 
+        // Candidates only merge when their edges carry the same requirement or
+        // the same `constrains` version set, so a merged line never reports a
+        // constraint that only some of its candidates have.
+        let merge_key = |edge: &ConflictEdge<S>| {
+            let constrains = match edge {
+                ConflictEdge::Conflict(ConflictCause::Constrains(version_set_id)) => {
+                    Some(*version_set_id)
+                }
+                _ => None,
+            };
+            (edge.try_requires(), constrains)
+        };
+
         // Gather information about nodes that can be merged
         let mut maybe_merge = HashMap::default();
         for node_id in graph.node_indices() {
@@ -626,12 +722,12 @@ impl<S: SolverId> ConflictGraph<S> {
             // distinct requirement is reported to the user (conda/rattler#2476).
             let predecessors: Vec<_> = graph
                 .edges_directed(node_id, Direction::Incoming)
-                .map(|e| (e.weight().try_requires(), e.source()))
+                .map(|e| (merge_key(e.weight()), e.source()))
                 .sorted_unstable()
                 .collect();
             let successors: Vec<_> = graph
                 .edges(node_id)
-                .map(|e| (e.weight().try_requires(), e.target()))
+                .map(|e| (merge_key(e.weight()), e.target()))
                 .sorted_unstable()
                 .collect();
 
@@ -837,6 +933,45 @@ impl Indenter {
     }
 }
 
+/// The candidates the report prints on one line: a group that
+/// [`ConflictGraph::simplify`] merged, or a single candidate.
+struct CandidateGroup<S> {
+    key: CandidateGroupKey<S>,
+    ids: Vec<S>,
+}
+
+/// Identifies a [`CandidateGroup`]: every candidate of a group has the same
+/// key, and no two groups share one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CandidateGroupKey<S>(S);
+
+impl<S: SolverId> CandidateGroup<S> {
+    /// The group that `solvable_id` is printed in.
+    fn of(solvable_id: S, merged_candidates: &HashMap<S, Rc<MergedConflictNode<S>>>) -> Self {
+        match merged_candidates.get(&solvable_id) {
+            Some(merged) => Self {
+                key: CandidateGroupKey(merged.ids.first().copied().unwrap_or(solvable_id)),
+                ids: merged.ids.clone(),
+            },
+            None => Self {
+                key: CandidateGroupKey(solvable_id),
+                ids: vec![solvable_id],
+            },
+        }
+    }
+}
+
+/// The text [`Interner::display_merged_solvables`] shows for some candidates.
+/// Candidates with the same text look the same to the reader.
+#[derive(PartialEq, Eq, Hash)]
+struct DisplayedAs(String);
+
+impl DisplayedAs {
+    fn of<I: Interner>(interner: &I, solvables: &[I::SolvableId]) -> Self {
+        Self(interner.display_merged_solvables(solvables).to_string())
+    }
+}
+
 /// A struct implementing [`fmt::Display`] that generates a user-friendly
 /// representation of a conflict graph
 pub struct DisplayUnsat<'i, I: Interner> {
@@ -844,6 +979,9 @@ pub struct DisplayUnsat<'i, I: Interner> {
     merged_candidates: HashMap<I::SolvableId, Rc<MergedConflictNode<I::SolvableId>>>,
     installable_set: HashSet<NodeIndex>,
     missing_set: HashSet<NodeIndex>,
+    /// Solvables whose group displays the same as another group of the
+    /// conflict, so their lines need the detailed display.
+    ambiguous: HashSet<I::SolvableId>,
     interner: &'i I,
 }
 
@@ -853,12 +991,110 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let installable_set = graph.get_installable_set();
         let missing_set = graph.get_missing_set();
 
+        // Candidates that display the same as another candidate of the
+        // conflict need the detailed display. That is the case for groups
+        // with the same text, and for a line that conflicts with a version it
+        // seems to contain, such as `a 2 | 3, which conflicts with a 3` when
+        // the two `a 3` are different candidates.
+        let group_of = |solvable_id| CandidateGroup::of(solvable_id, &merged_candidates);
+        let mut groups_by_text: HashMap<DisplayedAs, Vec<CandidateGroup<I::SolvableId>>> =
+            HashMap::default();
+        let mut seen = HashSet::new();
+        for nx in graph.graph.node_indices() {
+            let Some(solvable_id) = graph.graph[nx].solvable() else {
+                continue;
+            };
+            let group = group_of(solvable_id);
+            if !seen.insert(group.key) {
+                continue;
+            }
+            groups_by_text
+                .entry(DisplayedAs::of(interner, &group.ids))
+                .or_default()
+                .push(group);
+        }
+        let mut ambiguous: HashSet<_> = groups_by_text
+            .into_values()
+            .filter(|groups| groups.len() > 1)
+            .flatten()
+            .flat_map(|group| group.ids)
+            .collect();
+        // How each candidate of a group displays on its own.
+        let mut candidate_texts: HashMap<CandidateGroupKey<I::SolvableId>, HashSet<DisplayedAs>> =
+            HashMap::default();
+        for e in graph.graph.edge_references() {
+            if e.weight() != &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) {
+                continue;
+            }
+            let (Some(source), Some(target)) = (
+                graph.graph[e.source()].solvable(),
+                graph.graph[e.target()].solvable(),
+            ) else {
+                continue;
+            };
+            let (source_group, target_group) = (group_of(source), group_of(target));
+            for group in [&source_group, &target_group] {
+                candidate_texts.entry(group.key).or_insert_with(|| {
+                    group
+                        .ids
+                        .iter()
+                        .map(|&s| DisplayedAs::of(interner, &[s]))
+                        .collect()
+                });
+            }
+            if !candidate_texts[&source_group.key].is_disjoint(&candidate_texts[&target_group.key])
+            {
+                ambiguous.extend(source_group.ids);
+                ambiguous.extend(target_group.ids);
+            }
+        }
+
         Self {
             graph,
             merged_candidates,
             installable_set,
             missing_set,
+            ambiguous,
             interner,
+        }
+    }
+
+    /// The group that `solvable_id` is printed in.
+    fn group_of(&self, solvable_id: I::SolvableId) -> CandidateGroup<I::SolvableId> {
+        CandidateGroup::of(solvable_id, &self.merged_candidates)
+    }
+
+    /// The candidates to list under a requirement: one per
+    /// [`CandidateGroup`], leaving out the ones already printed in the tree.
+    /// Filtering before the last child is marked keeps every branch closed.
+    fn unreported_candidates(
+        &self,
+        candidates: impl IntoIterator<Item = NodeIndex>,
+        reported: &HashSet<SolvableIdOrRoot<I::SolvableId>>,
+    ) -> Vec<NodeIndex> {
+        let mut seen = HashSet::new();
+        candidates
+            .into_iter()
+            .filter(|&nx| {
+                self.graph.graph[nx].solvable().is_some_and(|solvable_id| {
+                    !reported.contains(&SolvableIdOrRoot::from(solvable_id))
+                        && seen.insert(self.group_of(solvable_id).key)
+                })
+            })
+            .collect()
+    }
+
+    /// Displays the solvables, with detail when one of them would otherwise
+    /// look the same as another candidate in the report.
+    fn display_solvables(&self, solvables: &[I::SolvableId]) -> String {
+        if solvables.iter().any(|s| self.ambiguous.contains(s)) {
+            self.interner
+                .display_merged_solvables_detailed(solvables)
+                .to_string()
+        } else {
+            self.interner
+                .display_merged_solvables(solvables)
+                .to_string()
         }
     }
 
@@ -877,6 +1113,140 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         })
     }
 
+    /// Names of the packages whose versions the conflict is about: the
+    /// packages of which two versions would be needed, and the packages whose
+    /// candidates are ruled out by a `constrains`. Locks are reported on their
+    /// own line, so they are left out here.
+    fn conflicting_names(&self) -> Vec<String> {
+        let graph = &self.graph.graph;
+        let mut names = graph
+            .edge_references()
+            .flat_map(|e| match e.weight() {
+                ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) => {
+                    vec![graph[e.source()].solvable(), graph[e.target()].solvable()]
+                }
+                ConflictEdge::Conflict(ConflictCause::Constrains(_)) => {
+                    vec![graph[e.target()].solvable()]
+                }
+                _ => Vec::new(),
+            })
+            .flatten()
+            .map(|s| {
+                self.interner
+                    .display_name(self.interner.solvable_name(s))
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Writes which of the requested packages conflict with each other, the
+    /// conclusion PubGrub ends with: the tree shows how, this names the
+    /// requirements the user can change. A requested requirement that cannot
+    /// be installed is listed with a smallest set of other requested
+    /// requirements that, by the clauses in the conflict graph, leave none of
+    /// its candidates installable. Requirements that cannot be installed
+    /// whatever else is requested, such as ones ruled out by a lock, are left
+    /// out.
+    fn fmt_requested_conflicts(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let graph = &self.graph.graph;
+        let requested: Vec<Requirement> = graph
+            .edges(self.graph.root_node)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .filter_map(|e| e.weight().try_requires())
+            .unique()
+            .collect();
+        let implications = Implications::new(&self.graph, self.interner);
+
+        let mut conflicts: Vec<RequestedConflict> = Vec::new();
+        for &blamed in &requested {
+            let Some(options) = implications.options.get(&blamed) else {
+                continue;
+            };
+            if options
+                .iter()
+                .any(|candidate| self.installable_set.contains(&candidate.0))
+            {
+                continue;
+            }
+            let ruled_out = |specs: &[Requirement]| {
+                implications
+                    .ruled_out_given(specs)
+                    .is_some_and(|ruled_out| {
+                        options
+                            .iter()
+                            .all(|candidate| ruled_out.contains(candidate))
+                    })
+            };
+            let mut others: Vec<_> = requested.iter().copied().filter(|&r| r != blamed).collect();
+            if ruled_out(&[]) || !ruled_out(&others) {
+                continue;
+            }
+            // Drop every requirement that is not needed to rule out the
+            // blamed one, so each one that is listed matters.
+            let mut index = 0;
+            while index < others.len() {
+                let mut without = others.clone();
+                without.remove(index);
+                if ruled_out(&without) {
+                    others = without;
+                } else {
+                    index += 1;
+                }
+            }
+            let conflict = RequestedConflict {
+                blamed,
+                ruled_out_by: others,
+            };
+            // Two requirements that rule each other out are reported once.
+            if conflicts
+                .iter()
+                .any(|reported| reported.involved() == conflict.involved())
+            {
+                continue;
+            }
+            conflicts.push(conflict);
+        }
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+
+        writeln!(f, "The conflict comes from these requested packages:")?;
+        let indenter = Indenter::new(true);
+        let mut lines = conflicts.into_iter().peekable();
+        while let Some(RequestedConflict {
+            blamed,
+            ruled_out_by,
+        }) = lines.next()
+        {
+            let others = ruled_out_by
+                .iter()
+                .map(|r| r.display(self.interner).to_string())
+                .collect::<Vec<_>>();
+            let others = match others.as_slice() {
+                [rest @ .., last] if !rest.is_empty() => {
+                    format!("{} and {last}", rest.join(", "))
+                }
+                _ => others.join(""),
+            };
+            let indenter = indenter.push_level_with_order(match lines.peek() {
+                Some(_) => ChildOrder::HasRemainingSiblings,
+                None => ChildOrder::Last,
+            });
+            writeln!(
+                f,
+                "{}{} conflicts with {others}",
+                indenter.get_indent(),
+                blamed.display(self.interner)
+            )?;
+        }
+        Ok(())
+    }
+
     fn fmt_graph(
         &self,
         f: &mut Formatter<'_>,
@@ -886,6 +1256,18 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         pub enum DisplayOp {
             Requirement(Requirement, Vec<EdgeIndex>),
             Candidate(NodeIndex),
+            /// A `constrains` of the candidate node on the version set.
+            Constraint(NodeIndex, VersionSetId, ConstraintLine),
+        }
+
+        /// Whether a candidate's `constrains` lines follow its requirements,
+        /// which decides how they read.
+        #[derive(Clone, Copy)]
+        pub enum ConstraintLine {
+            /// Under "would require", as "and constrain …".
+            AfterRequirements,
+            /// Under "would constrain".
+            OnlyConstraints,
         }
 
         let graph = &self.graph.graph;
@@ -939,7 +1321,50 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     let target_nx = graph.edge_endpoints(edges[0]).unwrap().1;
                     let missing =
                         edges.len() == 1 && graph[target_nx] == ConflictNode::UnresolvedDependency;
-                    if missing {
+                    // An option of an installable requirement whose only
+                    // problem is that another version of the same package is
+                    // installed adds nothing next to that version, so it is
+                    // not listed.
+                    let only_forbids_multiple = |nx: NodeIndex| {
+                        let mut out = graph.edges(nx).peekable();
+                        out.peek().is_some()
+                            && out.all(|e| {
+                                e.weight()
+                                    == &ConflictEdge::Conflict(
+                                        ConflictCause::ForbidMultipleInstances,
+                                    )
+                            })
+                    };
+                    let is_listed = |nx: &NodeIndex| {
+                        !installable
+                            || installable_nodes.contains(nx)
+                            || !only_forbids_multiple(*nx)
+                    };
+                    // When every candidate that would be listed was already
+                    // explained earlier in the tree, refer back to it instead
+                    // of printing an empty or repeated subtree.
+                    let mut listed = edges
+                        .iter()
+                        .map(|&e| graph.edge_endpoints(e).unwrap().1)
+                        .filter(is_listed)
+                        .peekable();
+                    let explained_above = listed.peek().is_some()
+                        && listed.all(|nx| {
+                            graph[nx]
+                                .solvable()
+                                .is_some_and(|s| reported.contains(&SolvableIdOrRoot::from(s)))
+                        });
+                    if !missing && explained_above {
+                        let state = if installable { "can" } else { "cannot" };
+                        if top_level {
+                            writeln!(f, "{indent}{req} {state} be installed (as reported above)")?;
+                        } else {
+                            writeln!(
+                                f,
+                                "{indent}{req}, which {state} be installed (as reported above)"
+                            )?;
+                        }
+                    } else if missing {
                         // No candidates for requirement
                         if top_level {
                             writeln!(f, "{indent}No candidates were found for {req}.")?;
@@ -960,50 +1385,27 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             )?;
                         }
 
-                        let children: Vec<_> = edges
+                        // List every option, not only the installable ones:
+                        // why the other options fail is often what the user
+                        // has to change (see prefix-dev/resolvo#252). The
+                        // stack prints the last child first, so installable
+                        // options are sorted to the end to be shown first.
+                        let candidates = edges
                             .iter()
-                            .filter(|&&e| {
+                            .filter(|&&e| is_listed(&graph.edge_endpoints(e).unwrap().1))
+                            .sorted_by_key(|&&e| {
                                 installable_nodes.contains(&graph.edge_endpoints(e).unwrap().1)
                             })
-                            .map(|&e| {
-                                (
-                                    DisplayOp::Candidate(graph.edge_endpoints(e).unwrap().1),
-                                    indenter.push_level(),
-                                )
-                            })
+                            .map(|&e| graph.edge_endpoints(e).unwrap().1);
+                        let mut children: Vec<_> = self
+                            .unreported_candidates(candidates, &reported)
+                            .into_iter()
+                            .map(|nx| (DisplayOp::Candidate(nx), indenter.push_level()))
                             .collect();
-
-                        // TODO: this is an utterly ugly hack that should be burnt to ashes
-                        let mut deduplicated_children = Vec::new();
-                        let mut merged_and_seen = HashSet::new();
-                        for child in children {
-                            let (DisplayOp::Candidate(child_node), _) = child else {
-                                unreachable!()
-                            };
-                            let solvable_id = graph[child_node].solvable_or_root();
-                            let Some(solvable_id) = solvable_id.solvable() else {
-                                continue;
-                            };
-
-                            let merged = self.merged_candidates.get(&solvable_id);
-
-                            // Skip merged stuff that we have already seen
-                            if merged_and_seen.contains(&solvable_id) {
-                                continue;
-                            }
-
-                            if let Some(merged) = merged {
-                                merged_and_seen.extend(merged.ids.iter().copied())
-                            }
-
-                            deduplicated_children.push(child);
+                        if let Some((_, first)) = children.first_mut() {
+                            first.set_last();
                         }
-
-                        if !deduplicated_children.is_empty() {
-                            deduplicated_children[0].1.set_last();
-                        }
-
-                        stack.extend(deduplicated_children);
+                        stack.extend(children);
                     } else {
                         // Package cannot be installed (the conflicting requirement is further down
                         // the tree)
@@ -1019,68 +1421,76 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             )?;
                         }
 
-                        let children: Vec<_> = edges
-                            .iter()
-                            .map(|&e| {
-                                (
-                                    DisplayOp::Candidate(graph.edge_endpoints(e).unwrap().1),
-                                    indenter.push_level(),
-                                )
-                            })
+                        let candidates = edges.iter().map(|&e| graph.edge_endpoints(e).unwrap().1);
+                        let mut children: Vec<_> = self
+                            .unreported_candidates(candidates, &reported)
+                            .into_iter()
+                            .map(|nx| (DisplayOp::Candidate(nx), indenter.push_level()))
                             .collect();
-
-                        // TODO: this is an utterly ugly hack that should be burnt to ashes
-                        let mut deduplicated_children = Vec::new();
-                        let mut merged_and_seen = HashSet::new();
-                        for child in children {
-                            let (DisplayOp::Candidate(child_node), _) = child else {
-                                unreachable!()
-                            };
-                            let Some(solvable_id) = graph[child_node].solvable() else {
-                                continue;
-                            };
-                            let merged = self.merged_candidates.get(&solvable_id);
-
-                            // Skip merged stuff that we have already seen
-                            if merged_and_seen.contains(&solvable_id) {
-                                continue;
-                            }
-
-                            if let Some(merged) = merged {
-                                merged_and_seen.extend(merged.ids.iter().copied())
-                            }
-
-                            deduplicated_children.push(child);
+                        if let Some((_, first)) = children.first_mut() {
+                            first.set_last();
                         }
-
-                        if !deduplicated_children.is_empty() {
-                            deduplicated_children[0].1.set_last();
-                        }
-
-                        stack.extend(deduplicated_children);
+                        stack.extend(children);
+                    }
+                }
+                DisplayOp::Constraint(candidate, version_set_id, line) => {
+                    let name = self
+                        .interner
+                        .display_name(self.interner.version_set_name(version_set_id));
+                    let version_set = self.interner.display_version_set(version_set_id);
+                    let prefix = match line {
+                        ConstraintLine::AfterRequirements => "and constrain ",
+                        ConstraintLine::OnlyConstraints => "",
+                    };
+                    // The candidates this constraint rules out.
+                    let excluded: Vec<_> = graph
+                        .edges(candidate)
+                        .filter(|e| {
+                            e.weight()
+                                == &ConflictEdge::Conflict(ConflictCause::Constrains(
+                                    version_set_id,
+                                ))
+                        })
+                        .filter_map(|e| graph[e.target()].solvable())
+                        .collect();
+                    if excluded.is_empty() {
+                        writeln!(
+                            f,
+                            "{indent}{prefix}{name} {version_set}, which conflicts with any installable versions previously reported",
+                        )?;
+                    } else {
+                        writeln!(
+                            f,
+                            "{indent}{prefix}{name} {version_set}, which conflicts with {}{}",
+                            self.display_solvables(&excluded),
+                            reported_above(&excluded, &reported)
+                        )?;
                     }
                 }
                 DisplayOp::Candidate(candidate) => {
                     let solvable_id = graph[candidate].solvable_or_root();
+                    let group = solvable_id.solvable().map(|s| self.group_of(s));
 
-                    if reported.contains(&solvable_id) {
+                    // A sibling's subtree printed this candidate after the
+                    // siblings were laid out. Refer back to it rather than
+                    // skipping the line, which would leave the branch open.
+                    if !reported.insert(solvable_id) {
+                        if let Some(group) = &group {
+                            writeln!(
+                                f,
+                                "{indent}{} (as reported above)",
+                                self.display_solvables(&group.ids)
+                            )?;
+                        }
                         continue;
                     }
 
-                    let version = if let Some(merged) = solvable_id
-                        .solvable()
-                        .and_then(|solvable_id| self.merged_candidates.get(&solvable_id))
-                    {
-                        reported.extend(merged.ids.iter().copied().map(SolvableIdOrRoot::from));
-                        self.interner
-                            .display_merged_solvables(&merged.ids)
-                            .to_string()
-                    } else if let Some(solvable_id) = solvable_id.solvable() {
-                        self.interner
-                            .display_merged_solvables(&[solvable_id])
-                            .to_string()
-                    } else {
-                        "<root>".to_string()
+                    let version = match &group {
+                        Some(group) => {
+                            reported.extend(group.ids.iter().copied().map(SolvableIdOrRoot::from));
+                            self.display_solvables(&group.ids)
+                        }
+                        None => "<root>".to_string(),
                     };
 
                     let excluded = graph
@@ -1094,16 +1504,16 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             }
                             _ => None,
                         });
-                    let already_installed = graph.edges(candidate).any(|e| {
-                        e.weight()
-                            == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
-                    });
-                    let constrains_conflict = graph.edges(candidate).any(|e| {
-                        matches!(
-                            e.weight(),
-                            ConflictEdge::Conflict(ConflictCause::Constrains(_))
-                        )
-                    });
+                    // The versions of the same package this candidate cannot
+                    // be installed next to.
+                    let conflicting_versions: Vec<_> = graph
+                        .edges(candidate)
+                        .filter(|e| {
+                            e.weight()
+                                == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
+                        })
+                        .filter_map(|e| graph[e.target()].solvable())
+                        .collect();
                     let is_leaf = graph.edges(candidate).next().is_none();
 
                     if let Some(excluded_reason) = excluded {
@@ -1114,76 +1524,349 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         )?;
                     } else if is_leaf {
                         writeln!(f, "{indent}{version}")?;
-                    } else if already_installed {
+                    } else if !conflicting_versions.is_empty() {
                         writeln!(
                             f,
-                            "{indent}{version}, which conflicts with the versions reported above."
+                            "{indent}{version}, which conflicts with {}{}.",
+                            self.display_solvables(&conflicting_versions),
+                            reported_above(&conflicting_versions, &reported)
                         )?;
-                    } else if constrains_conflict {
-                        let mut version_sets = graph
+                    } else {
+                        // A candidate can both require packages and constrain
+                        // others; show both so a constraint is never reported
+                        // without the requirement that brought its target in.
+                        let has_requires = graph
                             .edges(candidate)
-                            .flat_map(|e| match e.weight() {
+                            .any(|e| e.weight().try_requires().is_some());
+                        let constraint_line = if has_requires {
+                            ConstraintLine::AfterRequirements
+                        } else {
+                            ConstraintLine::OnlyConstraints
+                        };
+                        let constraints = graph
+                            .edges(candidate)
+                            .filter_map(|e| match e.weight() {
                                 ConflictEdge::Conflict(ConflictCause::Constrains(
                                     version_set_id,
-                                )) => Some(version_set_id),
+                                )) => Some(*version_set_id),
                                 _ => None,
                             })
-                            .dedup()
-                            .peekable();
-
-                        writeln!(f, "{indent}{version} would constrain",)?;
-
-                        let mut indenter = indenter.push_level();
-                        while let Some(&version_set_id) = version_sets.next() {
-                            let name = self
-                                .interner
-                                .display_name(self.interner.version_set_name(version_set_id));
-                            let version_set = self.interner.display_version_set(version_set_id);
-
-                            if version_sets.peek().is_none() {
-                                indenter.set_last();
-                            }
-                            let indent = indenter.get_indent();
-                            writeln!(
-                                f,
-                                "{indent}{name} {version_set}, which conflicts with any installable versions previously reported",
-                            )?;
-                        }
-                    } else {
-                        writeln!(f, "{indent}{version} would require",)?;
-                        let mut requirements = graph
+                            .unique()
+                            .map(|version_set_id| {
+                                (
+                                    DisplayOp::Constraint(
+                                        candidate,
+                                        version_set_id,
+                                        constraint_line,
+                                    ),
+                                    indenter.push_level(),
+                                )
+                            });
+                        let requirements = graph
                             .edges(candidate)
-                            .chunk_by(|e| e.weight().requires())
+                            .filter_map(|e| e.weight().try_requires().map(|r| (r, e.id())))
+                            .chunk_by(|(requirement, _)| *requirement)
                             .into_iter()
-                            .map(|(version_set_id, group)| {
-                                let edges: Vec<_> = group.map(|e| e.id()).collect();
-                                (version_set_id, edges)
+                            .map(|(requirement, group)| {
+                                let edges: Vec<_> = group.map(|(_, e)| e).collect();
+                                (requirement, edges)
                             })
-                            .sorted_by_key(|(_version_set_id, edges)| {
+                            .sorted_by_key(|(_requirement, edges)| {
                                 edges.iter().any(|&edge| {
                                     installable_nodes
                                         .contains(&graph.edge_endpoints(edge).unwrap().1)
                                 })
                             })
-                            .map(|(version_set_id, edges)| {
+                            .map(|(requirement, edges)| {
                                 (
-                                    DisplayOp::Requirement(version_set_id, edges),
+                                    DisplayOp::Requirement(requirement, edges),
                                     indenter.push_level(),
                                 )
-                            })
-                            .collect::<Vec<_>>();
+                            });
 
-                        if !requirements.is_empty() {
-                            requirements[0].1.set_last();
+                        match constraint_line {
+                            ConstraintLine::AfterRequirements => {
+                                writeln!(f, "{indent}{version} would require")?
+                            }
+                            ConstraintLine::OnlyConstraints => {
+                                writeln!(f, "{indent}{version} would constrain")?
+                            }
                         }
 
-                        stack.extend(requirements);
+                        // The stack prints the last element first: constraints
+                        // go first in the vector so they print after the
+                        // requirements.
+                        let mut children: Vec<_> = constraints.chain(requirements).collect();
+                        if !children.is_empty() {
+                            children[0].1.set_last();
+                        }
+                        stack.extend(children);
                     }
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+/// " reported above" when every solvable was already printed in the tree, so
+/// a back reference never points at a line that comes later.
+fn reported_above<S: SolverId>(
+    solvables: &[S],
+    reported: &HashSet<SolvableIdOrRoot<S>>,
+) -> &'static str {
+    if solvables
+        .iter()
+        .all(|&s| reported.contains(&SolvableIdOrRoot::from(s)))
+    {
+        " reported above"
+    } else {
+        ""
+    }
+}
+
+/// A requested requirement that cannot be installed, with a smallest set of
+/// other requested requirements that rules out all of its candidates.
+struct RequestedConflict {
+    blamed: Requirement,
+    ruled_out_by: Vec<Requirement>,
+}
+
+impl RequestedConflict {
+    /// Every requirement the conflict involves, in a fixed order.
+    fn involved(&self) -> Vec<Requirement> {
+        let mut involved = self.ruled_out_by.clone();
+        involved.push(self.blamed);
+        involved.sort();
+        involved
+    }
+}
+
+/// A node of the conflict graph that is a solvable, as opposed to the root,
+/// the node of a missing dependency, or an exclusion reason.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Candidate(NodeIndex);
+
+impl Candidate {
+    fn of<S: SolverId>(graph: &ConflictGraph<S>, nx: NodeIndex) -> Option<Self> {
+        graph.graph[nx].solvable().map(|_| Self(nx))
+    }
+}
+
+/// What the clauses of a conflict graph imply about which candidates cannot
+/// be installed once some requested requirements are installed. Every
+/// conclusion follows from the clauses, so the report never names a
+/// requirement that does not take part in the conflict.
+struct Implications<N> {
+    /// The candidates of each requirement; empty for a missing dependency.
+    options: HashMap<Requirement, Vec<Candidate>>,
+    /// The requirements of each candidate.
+    requires: HashMap<Candidate, Vec<Requirement>>,
+    /// The candidates each candidate rules out with a `constrains`, one list
+    /// per constrained version set.
+    constrains: HashMap<Candidate, Vec<Vec<Candidate>>>,
+    /// The name of each candidate of which only one version can be installed.
+    single_instance_name: HashMap<Candidate, N>,
+    /// Candidates that cannot be installed whatever is requested: excluded,
+    /// locked out, or constrained by the root.
+    always_ruled_out: HashSet<Candidate>,
+    candidates: Vec<Candidate>,
+}
+
+impl<N: SolverId> Implications<N> {
+    fn new<I: Interner<NameId = N>>(graph: &ConflictGraph<I::SolvableId>, interner: &I) -> Self {
+        let mut options: HashMap<Requirement, Vec<Candidate>> = HashMap::default();
+        let mut requires: HashMap<Candidate, Vec<Requirement>> = HashMap::default();
+        let mut constrains: HashMap<Candidate, HashMap<VersionSetId, Vec<Candidate>>> =
+            HashMap::default();
+        let mut single_instance_names = HashSet::new();
+        let mut always_ruled_out = HashSet::new();
+        let candidate = |node| Candidate::of(graph, node);
+        let name = |candidate: Candidate| {
+            graph.graph[candidate.0]
+                .solvable()
+                .map(|s| interner.solvable_name(s))
+        };
+        for e in graph.graph.edge_references() {
+            match *e.weight() {
+                ConflictEdge::Requires(requirement) => {
+                    // A requirement without candidates keeps an empty list.
+                    let targets = options.entry(requirement).or_default();
+                    if let Some(target) = candidate(e.target())
+                        && !targets.contains(&target)
+                    {
+                        targets.push(target);
+                    }
+                    if let Some(source) = candidate(e.source()) {
+                        let required = requires.entry(source).or_default();
+                        if !required.contains(&requirement) {
+                            required.push(requirement);
+                        }
+                    }
+                }
+                ConflictEdge::Conflict(ConflictCause::Constrains(version_set_id)) => {
+                    let Some(target) = candidate(e.target()) else {
+                        continue;
+                    };
+                    if e.source() == graph.root_node {
+                        always_ruled_out.insert(target);
+                    } else if let Some(source) = candidate(e.source()) {
+                        constrains
+                            .entry(source)
+                            .or_default()
+                            .entry(version_set_id)
+                            .or_default()
+                            .push(target);
+                    }
+                }
+                ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) => {
+                    single_instance_names.extend(candidate(e.source()).and_then(name));
+                    single_instance_names.extend(candidate(e.target()).and_then(name));
+                }
+                ConflictEdge::Conflict(ConflictCause::Locked(_)) => {
+                    always_ruled_out.extend(candidate(e.target()));
+                }
+                ConflictEdge::Conflict(ConflictCause::Excluded) => {
+                    always_ruled_out.extend(candidate(e.source()));
+                }
+            }
+        }
+        let candidates: Vec<_> = graph.graph.node_indices().filter_map(candidate).collect();
+        let single_instance_name = candidates
+            .iter()
+            .filter_map(|&candidate| {
+                name(candidate)
+                    .filter(|name| single_instance_names.contains(name))
+                    .map(|name| (candidate, name))
+            })
+            .collect();
+        Self {
+            options,
+            requires,
+            constrains: constrains
+                .into_iter()
+                .map(|(candidate, by_version_set)| {
+                    (candidate, by_version_set.into_values().collect())
+                })
+                .collect(),
+            single_instance_name,
+            always_ruled_out,
+            candidates,
+        }
+    }
+
+    /// The candidates that cannot be installed when all of `specs` are, or
+    /// `None` when `specs` cannot be installed together.
+    fn ruled_out_given(&self, specs: &[Requirement]) -> Option<HashSet<Candidate>> {
+        let mut ruled_out = self.always_ruled_out.clone();
+        loop {
+            let mut implied = HashMap::default();
+            let mut forced = HashSet::new();
+            for &spec in specs {
+                forced.extend(self.implied(spec, &ruled_out, &mut implied, &mut Vec::new()));
+            }
+            // For each forced requirement, the candidates one of which is
+            // installed.
+            let installed_from: Vec<Vec<Candidate>> = forced
+                .iter()
+                .map(|requirement| self.viable(*requirement, &ruled_out))
+                .collect();
+            if installed_from.iter().any(Vec::is_empty) {
+                return None;
+            }
+            let newly_ruled_out: Vec<_> = self
+                .candidates
+                .iter()
+                .copied()
+                .filter(|candidate| !ruled_out.contains(candidate))
+                .filter(|&candidate| self.is_ruled_out(candidate, &ruled_out, &installed_from))
+                .collect();
+            if newly_ruled_out.is_empty() {
+                return Some(ruled_out);
+            }
+            ruled_out.extend(newly_ruled_out);
+        }
+    }
+
+    fn viable(&self, requirement: Requirement, ruled_out: &HashSet<Candidate>) -> Vec<Candidate> {
+        self.options
+            .get(&requirement)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|candidate| !ruled_out.contains(candidate))
+            .collect()
+    }
+
+    fn is_ruled_out(
+        &self,
+        candidate: Candidate,
+        ruled_out: &HashSet<Candidate>,
+        installed_from: &[Vec<Candidate>],
+    ) -> bool {
+        // A requirement without an installable candidate.
+        let unsatisfiable_requirement = self.requires.get(&candidate).is_some_and(|requirements| {
+            requirements
+                .iter()
+                .any(|&requirement| self.viable(requirement, ruled_out).is_empty())
+        });
+        // Another version of the same package is installed.
+        let other_version_installed =
+            self.single_instance_name
+                .get(&candidate)
+                .is_some_and(|name| {
+                    installed_from.iter().any(|from| {
+                        !from.contains(&candidate)
+                            && from
+                                .iter()
+                                .all(|other| self.single_instance_name.get(other) == Some(name))
+                    })
+                });
+        // A candidate this one constrains out is installed.
+        let constrains_installed = self.constrains.get(&candidate).is_some_and(|constrained| {
+            constrained.iter().any(|excluded| {
+                installed_from
+                    .iter()
+                    .any(|from| from.iter().all(|other| excluded.contains(other)))
+            })
+        });
+        unsatisfiable_requirement || other_version_installed || constrains_installed
+    }
+
+    /// The requirements that installing `requirement` implies: itself, and
+    /// those every one of its viable candidates implies. A cycle implies
+    /// nothing more, which keeps the result a safe underestimate.
+    fn implied(
+        &self,
+        requirement: Requirement,
+        ruled_out: &HashSet<Candidate>,
+        memo: &mut HashMap<Requirement, HashSet<Requirement>>,
+        visiting: &mut Vec<Requirement>,
+    ) -> HashSet<Requirement> {
+        if let Some(implied) = memo.get(&requirement) {
+            return implied.clone();
+        }
+        if visiting.contains(&requirement) {
+            return HashSet::from([requirement]);
+        }
+        visiting.push(requirement);
+        let mut common: Option<HashSet<Requirement>> = None;
+        for candidate in self.viable(requirement, ruled_out) {
+            let mut of_candidate = HashSet::new();
+            for &required in self.requires.get(&candidate).into_iter().flatten() {
+                of_candidate.extend(self.implied(required, ruled_out, memo, visiting));
+            }
+            common = Some(match common {
+                None => of_candidate,
+                Some(common) => common.intersection(&of_candidate).copied().collect(),
+            });
+        }
+        visiting.pop();
+        let mut implied = common.unwrap_or_default();
+        implied.insert(requirement);
+        memo.insert(requirement, implied.clone());
+        implied
     }
 }
 
@@ -1200,7 +1883,19 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
         }
 
         if !top_level_conflicts.is_empty() {
-            writeln!(f, "The following packages are incompatible")?;
+            let names = self.conflicting_names();
+            match names.as_slice() {
+                [] => writeln!(f, "The following packages are incompatible")?,
+                [name] => writeln!(
+                    f,
+                    "The following packages are incompatible because they require conflicting versions of {name}"
+                )?,
+                [rest @ .., last] => writeln!(
+                    f,
+                    "The following packages are incompatible because they require conflicting versions of {} and {last}",
+                    rest.join(", ")
+                )?,
+            }
             self.fmt_graph(f, &top_level_conflicts, true)?;
 
             // Conflicts caused by locked dependencies. Every `Lock` clause
@@ -1261,6 +1956,8 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
                 });
                 writeln!(f, "{}{line}", indenter.get_indent())?;
             }
+
+            self.fmt_requested_conflicts(f)?;
         }
 
         Ok(())

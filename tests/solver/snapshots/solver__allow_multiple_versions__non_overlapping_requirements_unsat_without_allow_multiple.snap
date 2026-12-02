@@ -2,12 +2,14 @@
 source: tests/solver/main.rs
 expression: result
 ---
-The following packages are incompatible
-├─ kmod-a * can be installed with any of the following options:
-│  └─ kmod-a 1 would require
-│     └─ kernel >=1, <2, which can be installed with any of the following options:
-│        └─ kernel 1
-└─ kmod-b * cannot be installed because there are no viable options:
-   └─ kmod-b 1 would require
-      └─ kernel >=3, <4, which cannot be installed because there are no viable options:
-         └─ kernel 3, which conflicts with the versions reported above.
+The following packages are incompatible because they require conflicting versions of kernel
+├─ kmod-b * can be installed with any of the following options:
+│  └─ kmod-b 1 would require
+│     └─ kernel >=3, <4, which can be installed with any of the following options:
+│        └─ kernel 3
+└─ kmod-a * cannot be installed because there are no viable options:
+   └─ kmod-a 1 would require
+      └─ kernel >=1, <2, which cannot be installed because there are no viable options:
+         └─ kernel 1, which conflicts with kernel 3 reported above.
+The conflict comes from these requested packages:
+└─ kmod-a * conflicts with kmod-b *

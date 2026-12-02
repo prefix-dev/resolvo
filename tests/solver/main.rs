@@ -451,7 +451,8 @@ fn test_unsat_locked_solvable_is_excluded() {
     insta::assert_snapshot!(solve_snapshot(provider, &["c"]), @r"
     The following packages are incompatible
     └─ c * can be installed with any of the following options:
-       └─ c 2 | 3 | 4
+       ├─ c 2 | 3 | 4
+       └─ c 1 is excluded because it is not available locally
     └─ c 1 is locked, but it is excluded because it is not available locally
     ");
 }
@@ -597,6 +598,175 @@ fn test_unsat_constrains() {
     provider.add_package("c", 8.into(), &[], &["b 0..50"]);
     let error = solve_unsat(provider, &["a", "c"]);
     insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_shared_dependency_reported_once() {
+    // Modeled on prefix-dev/resolvo#252: two builds of hdf5 reach the same
+    // libgfortran candidate, once directly and once through mpich.
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("hdf5", 2, vec!["mpich", "libgfortran5 13..20"]),
+        ("hdf5", 1, vec!["libgfortran 5", "libgfortran5 13..20"]),
+        ("mpich", 1, vec!["libgfortran 5"]),
+        ("libgfortran", 5, vec![]),
+    ]);
+    provider.add_package("libgfortran5", 15.into(), &[], &["libgfortran 15..16"]);
+    provider.add_package("libgfortran5", 14.into(), &[], &["libgfortran 14..15"]);
+    let error = solve_unsat(provider, &["hdf5"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_names_every_root_requirement_involved() {
+    // Shape of prefix-dev/resolvo#252: the user pins libhwloc, and the only
+    // mpich build that avoids the old libgfortran needs a newer libhwloc. The
+    // problem is solvable without the libhwloc pin, so the report must
+    // mention it.
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("hdf5", 2, vec!["mpich", "libgfortran5 151..1000"]),
+        ("hdf5", 1, vec!["libgfortran 5..6"]),
+        ("mpich", 4, vec!["libhwloc 212..213"]),
+        ("mpich", 3, vec!["libgfortran 5..6"]),
+        ("libgfortran", 5, vec![]),
+        ("libgfortran", 143, vec![]),
+        ("libgfortran", 151, vec![]),
+        ("libhwloc", 211, vec![]),
+        ("libhwloc", 212, vec![]),
+    ]);
+    provider.add_package("libgfortran5", 151.into(), &[], &["libgfortran 151..152"]);
+    provider.add_package("libgfortran5", 143.into(), &[], &["libgfortran 143..144"]);
+    let error = solve_unsat(
+        provider,
+        &["hdf5", "libhwloc 211..212", "libgfortran5 143..1000"],
+    );
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_names_only_requirements_that_conflict() {
+    // Each numpy needs a different python. numpy 200 works with the python
+    // pin, so only scipy, whose numpy range needs an older python, conflicts
+    // with it; `numpy *` conflicts with nothing, since dropping scipy solves
+    // the problem.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("python", 312, vec![]),
+        ("python", 311, vec![]),
+        ("python", 310, vec![]),
+        ("python", 39, vec![]),
+        ("numpy", 200, vec!["python 312..313"]),
+        ("numpy", 126, vec!["python 311..312"]),
+        ("numpy", 125, vec!["python 310..311"]),
+        ("numpy", 124, vec!["python 39..40"]),
+        ("scipy", 303, vec!["numpy 124..127"]),
+        ("scipy", 302, vec!["numpy 124..127"]),
+        ("scipy", 301, vec!["numpy 124..127"]),
+    ]);
+    let error = solve_unsat(provider, &["python 312..313", "numpy", "scipy"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_closes_branch_when_option_reported_above() {
+    // python 6 is explained under `x 2`, so of the options of `python 6..8`
+    // only python 7 is printed, and it must close the branch.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("python", 9, vec![]),
+        ("python", 7, vec![]),
+        ("python", 6, vec![]),
+        ("x", 2, vec!["python 6..7"]),
+        ("x", 1, vec!["python 6..8"]),
+    ]);
+    let error = solve_unsat(provider, &["x", "python 9..10"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_tells_apart_builds_of_the_same_version() {
+    // Both builds of `a 3` fail, each through a different `d`, so they are
+    // listed apart. Without their builds both lines would read
+    // `a 3 would require`.
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("a", Pack::new(3).with_build("x"), &["d 1..2"], &[]);
+    provider.add_package("a", Pack::new(3).with_build("y"), &["d 2..3"], &[]);
+    for version in 1..=3 {
+        provider.add_package("d", Pack::new(version), &[], &[]);
+    }
+    let error = solve_unsat(provider, &["a 3..4", "d 3..4"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_refers_back_to_option_reported_by_sibling() {
+    // `p 1` is an option of `p *`, but it is also explained inside the
+    // subtree of its sibling `p 2`, which prints first. Its own line refers
+    // back to that instead of being dropped, which would leave the branch
+    // without a closing `└─`.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("p", 2, vec!["q"]),
+        ("p", 1, vec!["z 2..3"]),
+        ("q", 1, vec!["p 1..2"]),
+        ("z", 1, vec![]),
+        ("z", 2, vec![]),
+    ]);
+    let error = solve_unsat(provider, &["p", "z 1..2"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_blames_transitive_side() {
+    // The directly requested `b` stays the fixed point of the explanation and
+    // the versions that `a` needs through `c` are blamed, whatever the order
+    // of the specs. Before, swapping the specs blamed the user's `b 0..3`.
+    let provider = || {
+        BundleBoxProvider::from_packages(&[
+            ("a", 2, vec!["c"]),
+            ("a", 1, vec!["c"]),
+            ("c", 2, vec!["b 5..10"]),
+            ("c", 1, vec!["b 6..10"]),
+            ("b", 1, vec![]),
+            ("b", 2, vec![]),
+            ("b", 5, vec![]),
+            ("b", 6, vec![]),
+        ])
+    };
+    let first = solve_unsat(provider(), &["a", "b 0..3"]);
+    let second = solve_unsat(provider(), &["b 0..3", "a"]);
+    for error in [&first, &second] {
+        assert!(
+            error.contains("b 5, which conflicts with b 1 | 2"),
+            "{error}"
+        );
+        assert!(
+            error.contains("b 6, which conflicts with b 1 | 2"),
+            "{error}"
+        );
+        assert!(!error.contains("b 1 | 2, which conflicts"), "{error}");
+    }
+}
+
+#[test]
+fn test_unsat_blame_does_not_depend_on_spec_order() {
+    // Both specs are requested directly, so neither is closer to the root.
+    // The side with the version the provider prefers, `a 4`, is kept whatever
+    // the order of the specs, and so is `a 3`, which satisfies the same spec.
+    // Before, the side that was blamed swapped with the specs.
+    let provider = || {
+        BundleBoxProvider::from_packages(&[
+            ("a", 1, vec![]),
+            ("a", 2, vec![]),
+            ("a", 3, vec![]),
+            ("a", 4, vec![]),
+        ])
+    };
+    let first = solve_unsat(provider(), &["a 0..3", "a 3..5"]);
+    let second = solve_unsat(provider(), &["a 3..5", "a 0..3"]);
+    for error in [&first, &second] {
+        assert!(
+            error.contains("a 1 | 2, which conflicts with a 3 | 4"),
+            "{error}"
+        );
+        assert!(!error.contains("a 3 | 4, which conflicts"), "{error}");
+    }
 }
 
 #[test]

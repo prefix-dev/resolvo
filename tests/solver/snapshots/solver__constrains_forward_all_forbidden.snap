@@ -2,7 +2,9 @@
 source: tests/solver/main.rs
 expression: error
 ---
-The following packages are incompatible
+The following packages are incompatible because they require conflicting versions of b
 └─ a * cannot be installed because there are no viable options:
-   └─ a 1 would constrain
-      └─ b >=100, <200, which conflicts with any installable versions previously reported
+   └─ a 1 would require
+      ├─ b *, which can be installed with any of the following options:
+      │  └─ b 1 | 2
+      └─ and constrain b >=100, <200, which conflicts with b 1 | 2 reported above

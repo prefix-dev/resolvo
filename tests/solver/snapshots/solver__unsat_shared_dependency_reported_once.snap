@@ -1,0 +1,19 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of libgfortran
+└─ hdf5 * cannot be installed because there are no viable options:
+   ├─ hdf5 2 would require
+   │  ├─ mpich *, which can be installed with any of the following options:
+   │  │  └─ mpich 1 would require
+   │  │     └─ libgfortran >=5, <6, which can be installed with any of the following options:
+   │  │        └─ libgfortran 5
+   │  └─ libgfortran5 >=13, <20, which cannot be installed because there are no viable options:
+   │     ├─ libgfortran5 15 would constrain
+   │     │  └─ libgfortran >=15, <16, which conflicts with libgfortran 5 reported above
+   │     └─ libgfortran5 14 would constrain
+   │        └─ libgfortran >=14, <15, which conflicts with libgfortran 5 reported above
+   └─ hdf5 1 would require
+      ├─ libgfortran >=5, <6, which can be installed (as reported above)
+      └─ libgfortran5 >=13, <20, which cannot be installed (as reported above)

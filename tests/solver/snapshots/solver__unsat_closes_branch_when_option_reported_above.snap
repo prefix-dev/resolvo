@@ -1,0 +1,16 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of python
+├─ python >=9, <10 can be installed with any of the following options:
+│  └─ python 9
+└─ x * cannot be installed because there are no viable options:
+   ├─ x 2 would require
+   │  └─ python >=6, <7, which cannot be installed because there are no viable options:
+   │     └─ python 6, which conflicts with python 9 reported above.
+   └─ x 1 would require
+      └─ python >=6, <8, which cannot be installed because there are no viable options:
+         └─ python 7, which conflicts with python 9 reported above.
+The conflict comes from these requested packages:
+└─ x * conflicts with python >=9, <10
