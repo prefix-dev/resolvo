@@ -1007,91 +1007,78 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
 
     /// Writes which of the requested packages conflict with each other, the
     /// conclusion PubGrub ends with: the tree shows how, this names the
-    /// requirements the user can change. A conflict links two requirements
-    /// when its blamed side is reached from one and the version it clashes
-    /// with from the other.
+    /// requirements the user can change. A requested requirement that cannot
+    /// be installed is listed with a smallest set of other requested
+    /// requirements that, by the clauses in the conflict graph, leave none of
+    /// its candidates installable. Requirements that cannot be installed
+    /// whatever else is requested, such as ones ruled out by a lock, are left
+    /// out.
     fn fmt_requested_conflicts(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let graph = &self.graph.graph;
-
-        // The nodes each requested requirement brings in, in request order.
-        let mut requested: Vec<(Requirement, HashSet<NodeIndex>)> = Vec::new();
-        for e in graph
+        let requested: Vec<Requirement> = graph
             .edges(self.graph.root_node)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-        {
-            let Some(requirement) = e.weight().try_requires() else {
-                continue;
-            };
-            let reach = match requested.iter_mut().find(|(r, _)| *r == requirement) {
-                Some((_, reach)) => reach,
-                None => {
-                    requested.push((requirement, HashSet::new()));
-                    &mut requested.last_mut().unwrap().1
-                }
-            };
-            let mut stack = vec![e.target()];
-            while let Some(nx) = stack.pop() {
-                if reach.insert(nx) {
-                    stack.extend(
-                        graph
-                            .edges(nx)
-                            .filter(|e| e.weight().try_requires().is_some())
-                            .map(|e| e.target()),
-                    );
-                }
-            }
-        }
+            .filter_map(|e| e.weight().try_requires())
+            .unique()
+            .collect();
+        let implications = Implications::new(&self.graph, self.interner);
 
-        // For each blamed requirement, the requirements it conflicts with.
-        let mut conflicts: Vec<(usize, Vec<usize>)> = Vec::new();
-        for e in graph.edge_references() {
-            if !matches!(
-                e.weight(),
-                ConflictEdge::Conflict(
-                    ConflictCause::ForbidMultipleInstances | ConflictCause::Constrains(_)
-                )
-            ) || e.source() == self.graph.root_node
-            {
+        let mut conflicts: Vec<(Requirement, Vec<Requirement>)> = Vec::new();
+        for &blamed in &requested {
+            let Some(options) = implications.options.get(&blamed) else {
+                continue;
+            };
+            if options.iter().any(|nx| self.installable_set.contains(nx)) {
                 continue;
             }
-            for (blamed, (_, from)) in requested.iter().enumerate() {
-                if !from.contains(&e.source()) {
-                    continue;
-                }
-                for (other, (_, to)) in requested.iter().enumerate() {
-                    if other == blamed || !to.contains(&e.target()) {
-                        continue;
-                    }
-                    // Report each pair once, under whichever side was blamed
-                    // first.
-                    if conflicts
-                        .iter()
-                        .any(|(b, others)| *b == other && others.contains(&blamed))
-                    {
-                        continue;
-                    }
-                    match conflicts.iter_mut().find(|(b, _)| *b == blamed) {
-                        Some((_, others)) if others.contains(&other) => {}
-                        Some((_, others)) => others.push(other),
-                        None => conflicts.push((blamed, vec![other])),
-                    }
+            let ruled_out = |specs: &[Requirement]| {
+                implications
+                    .ruled_out_given(specs)
+                    .is_some_and(|ruled_out| options.iter().all(|nx| ruled_out.contains(nx)))
+            };
+            let mut others: Vec<_> = requested.iter().copied().filter(|&r| r != blamed).collect();
+            if ruled_out(&[]) || !ruled_out(&others) {
+                continue;
+            }
+            // Drop every requirement that is not needed to rule out the
+            // blamed one, so each one that is listed matters.
+            let mut index = 0;
+            while index < others.len() {
+                let mut without = others.clone();
+                without.remove(index);
+                if ruled_out(&without) {
+                    others = without;
+                } else {
+                    index += 1;
                 }
             }
+            // Two requirements that rule each other out are reported once.
+            let involved = |blamed: Requirement, others: &[Requirement]| {
+                let mut involved = others.to_vec();
+                involved.push(blamed);
+                involved.sort();
+                involved
+            };
+            let set = involved(blamed, &others);
+            if conflicts.iter().any(|(b, o)| involved(*b, o) == set) {
+                continue;
+            }
+            conflicts.push((blamed, others));
         }
         if conflicts.is_empty() {
             return Ok(());
         }
-        conflicts.sort();
 
-        let display = |i: usize| requested[i].0.display(self.interner).to_string();
         writeln!(f, "The conflict comes from these requested packages:")?;
         let indenter = Indenter::new(true);
         let mut lines = conflicts.into_iter().peekable();
-        while let Some((blamed, mut others)) = lines.next() {
-            others.sort();
-            let others = others.into_iter().map(display).collect::<Vec<_>>();
+        while let Some((blamed, others)) = lines.next() {
+            let others = others
+                .iter()
+                .map(|r| r.display(self.interner).to_string())
+                .collect::<Vec<_>>();
             let others = match others.as_slice() {
                 [rest @ .., last] if !rest.is_empty() => {
                     format!("{} and {last}", rest.join(", "))
@@ -1106,7 +1093,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                 f,
                 "{}{} conflicts with {others}",
                 indenter.get_indent(),
-                display(blamed)
+                blamed.display(self.interner)
             )?;
         }
         Ok(())
@@ -1515,6 +1502,212 @@ fn reported_above<S: SolverId>(
         " reported above"
     } else {
         ""
+    }
+}
+
+/// What the clauses of a conflict graph imply about which candidates cannot
+/// be installed once some requested requirements are installed. Every
+/// conclusion follows from the clauses, so the report never names a
+/// requirement that does not take part in the conflict.
+struct Implications<N> {
+    /// The candidates of each requirement.
+    options: HashMap<Requirement, Vec<NodeIndex>>,
+    /// The requirements of each candidate.
+    requires: HashMap<NodeIndex, Vec<Requirement>>,
+    /// The candidates each candidate rules out with a `constrains`, one list
+    /// per constrained version set.
+    constrains: HashMap<NodeIndex, Vec<Vec<NodeIndex>>>,
+    /// The name of each candidate of which only one version can be installed.
+    single_instance_name: HashMap<NodeIndex, N>,
+    /// Candidates that cannot be installed whatever is requested: excluded,
+    /// locked out, constrained by the root, or a missing dependency.
+    always_ruled_out: HashSet<NodeIndex>,
+    candidates: Vec<NodeIndex>,
+}
+
+impl<N: SolverId> Implications<N> {
+    fn new<I: Interner<NameId = N>>(graph: &ConflictGraph<I::SolvableId>, interner: &I) -> Self {
+        let mut options: HashMap<Requirement, Vec<NodeIndex>> = HashMap::default();
+        let mut requires: HashMap<NodeIndex, Vec<Requirement>> = HashMap::default();
+        let mut constrains: HashMap<NodeIndex, HashMap<VersionSetId, Vec<NodeIndex>>> =
+            HashMap::default();
+        let mut single_instance_names = HashSet::new();
+        let mut always_ruled_out: HashSet<NodeIndex> = graph.unresolved_node.into_iter().collect();
+        let name = |nx: NodeIndex| {
+            graph.graph[nx]
+                .solvable()
+                .map(|s| interner.solvable_name(s))
+        };
+        for e in graph.graph.edge_references() {
+            match *e.weight() {
+                ConflictEdge::Requires(requirement) => {
+                    let targets = options.entry(requirement).or_default();
+                    if !targets.contains(&e.target()) {
+                        targets.push(e.target());
+                    }
+                    let required = requires.entry(e.source()).or_default();
+                    if !required.contains(&requirement) {
+                        required.push(requirement);
+                    }
+                }
+                ConflictEdge::Conflict(ConflictCause::Constrains(version_set_id)) => {
+                    if e.source() == graph.root_node {
+                        always_ruled_out.insert(e.target());
+                    } else {
+                        constrains
+                            .entry(e.source())
+                            .or_default()
+                            .entry(version_set_id)
+                            .or_default()
+                            .push(e.target());
+                    }
+                }
+                ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) => {
+                    single_instance_names.extend(name(e.source()));
+                    single_instance_names.extend(name(e.target()));
+                }
+                ConflictEdge::Conflict(ConflictCause::Locked(_)) => {
+                    always_ruled_out.insert(e.target());
+                }
+                ConflictEdge::Conflict(ConflictCause::Excluded) => {
+                    always_ruled_out.insert(e.source());
+                }
+            }
+        }
+        let candidates: Vec<_> = graph
+            .graph
+            .node_indices()
+            .filter(|&nx| graph.graph[nx].solvable().is_some())
+            .collect();
+        let single_instance_name = candidates
+            .iter()
+            .filter_map(|&nx| {
+                name(nx)
+                    .filter(|name| single_instance_names.contains(name))
+                    .map(|name| (nx, name))
+            })
+            .collect();
+        Self {
+            options,
+            requires,
+            constrains: constrains
+                .into_iter()
+                .map(|(nx, by_version_set)| (nx, by_version_set.into_values().collect()))
+                .collect(),
+            single_instance_name,
+            always_ruled_out,
+            candidates,
+        }
+    }
+
+    /// The candidates that cannot be installed when all of `specs` are, or
+    /// `None` when `specs` cannot be installed together.
+    fn ruled_out_given(&self, specs: &[Requirement]) -> Option<HashSet<NodeIndex>> {
+        let mut ruled_out = self.always_ruled_out.clone();
+        loop {
+            let mut implied = HashMap::default();
+            let mut forced = HashSet::new();
+            for &spec in specs {
+                forced.extend(self.implied(spec, &ruled_out, &mut implied, &mut Vec::new()));
+            }
+            // For each forced requirement, the candidates one of which is
+            // installed.
+            let installed_from: Vec<Vec<NodeIndex>> = forced
+                .iter()
+                .map(|requirement| self.viable(*requirement, &ruled_out))
+                .collect();
+            if installed_from.iter().any(Vec::is_empty) {
+                return None;
+            }
+            let newly_ruled_out: Vec<_> = self
+                .candidates
+                .iter()
+                .copied()
+                .filter(|nx| !ruled_out.contains(nx))
+                .filter(|&nx| self.is_ruled_out(nx, &ruled_out, &installed_from))
+                .collect();
+            if newly_ruled_out.is_empty() {
+                return Some(ruled_out);
+            }
+            ruled_out.extend(newly_ruled_out);
+        }
+    }
+
+    fn viable(&self, requirement: Requirement, ruled_out: &HashSet<NodeIndex>) -> Vec<NodeIndex> {
+        self.options
+            .get(&requirement)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|nx| !ruled_out.contains(nx))
+            .collect()
+    }
+
+    fn is_ruled_out(
+        &self,
+        nx: NodeIndex,
+        ruled_out: &HashSet<NodeIndex>,
+        installed_from: &[Vec<NodeIndex>],
+    ) -> bool {
+        // A requirement without an installable candidate.
+        let unsatisfiable_requirement = self.requires.get(&nx).is_some_and(|requirements| {
+            requirements
+                .iter()
+                .any(|&requirement| self.viable(requirement, ruled_out).is_empty())
+        });
+        // Another version of the same package is installed.
+        let other_version_installed = self.single_instance_name.get(&nx).is_some_and(|name| {
+            installed_from.iter().any(|from| {
+                !from.contains(&nx)
+                    && from
+                        .iter()
+                        .all(|other| self.single_instance_name.get(other) == Some(name))
+            })
+        });
+        // A candidate this one constrains out is installed.
+        let constrains_installed = self.constrains.get(&nx).is_some_and(|constrained| {
+            constrained.iter().any(|excluded| {
+                installed_from
+                    .iter()
+                    .any(|from| from.iter().all(|other| excluded.contains(other)))
+            })
+        });
+        unsatisfiable_requirement || other_version_installed || constrains_installed
+    }
+
+    /// The requirements that installing `requirement` implies: itself, and
+    /// those every one of its viable candidates implies. A cycle implies
+    /// nothing more, which keeps the result a safe underestimate.
+    fn implied(
+        &self,
+        requirement: Requirement,
+        ruled_out: &HashSet<NodeIndex>,
+        memo: &mut HashMap<Requirement, HashSet<Requirement>>,
+        visiting: &mut Vec<Requirement>,
+    ) -> HashSet<Requirement> {
+        if let Some(implied) = memo.get(&requirement) {
+            return implied.clone();
+        }
+        if visiting.contains(&requirement) {
+            return HashSet::from([requirement]);
+        }
+        visiting.push(requirement);
+        let mut common: Option<HashSet<Requirement>> = None;
+        for candidate in self.viable(requirement, ruled_out) {
+            let mut of_candidate = HashSet::new();
+            for &required in self.requires.get(&candidate).into_iter().flatten() {
+                of_candidate.extend(self.implied(required, ruled_out, memo, visiting));
+            }
+            common = Some(match common {
+                None => of_candidate,
+                Some(common) => common.intersection(&of_candidate).copied().collect(),
+            });
+        }
+        visiting.pop();
+        let mut implied = common.unwrap_or_default();
+        implied.insert(requirement);
+        memo.insert(requirement, implied.clone());
+        implied
     }
 }
 

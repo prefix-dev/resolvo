@@ -1,0 +1,17 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of numpy and python
+├─ numpy * can be installed with any of the following options:
+│  ├─ numpy 200
+│  ├─ numpy 126, which conflicts with numpy 200 reported above.
+│  ├─ numpy 125, which conflicts with numpy 200 reported above.
+│  └─ numpy 124, which conflicts with numpy 200 reported above.
+├─ python >=312, <313 can be installed with any of the following options:
+│  └─ python 312
+└─ scipy * cannot be installed because there are no viable options:
+   └─ scipy 301 | 302 | 303 would require
+      └─ numpy >=124, <127, which cannot be installed (as reported above)
+The conflict comes from these requested packages:
+└─ scipy * conflicts with python >=312, <313

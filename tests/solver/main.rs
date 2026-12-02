@@ -643,6 +643,29 @@ fn test_unsat_names_every_root_requirement_involved() {
 }
 
 #[test]
+fn test_unsat_names_only_requirements_that_conflict() {
+    // Each numpy needs a different python. numpy 200 works with the python
+    // pin, so only scipy, whose numpy range needs an older python, conflicts
+    // with it; `numpy *` conflicts with nothing, since dropping scipy solves
+    // the problem.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("python", 312, vec![]),
+        ("python", 311, vec![]),
+        ("python", 310, vec![]),
+        ("python", 39, vec![]),
+        ("numpy", 200, vec!["python 312..313"]),
+        ("numpy", 126, vec!["python 311..312"]),
+        ("numpy", 125, vec!["python 310..311"]),
+        ("numpy", 124, vec!["python 39..40"]),
+        ("scipy", 303, vec!["numpy 124..127"]),
+        ("scipy", 302, vec!["numpy 124..127"]),
+        ("scipy", 301, vec!["numpy 124..127"]),
+    ]);
+    let error = solve_unsat(provider, &["python 312..313", "numpy", "scipy"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_blames_transitive_side() {
     // The directly requested `b` stays the fixed point of the explanation and
     // the versions that `a` needs through `c` are blamed, whatever the order

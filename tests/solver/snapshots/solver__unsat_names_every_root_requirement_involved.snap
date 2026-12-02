@@ -23,5 +23,4 @@ The following packages are incompatible because they require conflicting version
    └─ libgfortran5 143 would constrain
       └─ libgfortran >=143, <144, which conflicts with libgfortran 5 reported above
 The conflict comes from these requested packages:
-├─ libgfortran5 >=143, <1000 conflicts with hdf5 *
-└─ hdf5 * conflicts with libhwloc >=211, <212
+└─ libgfortran5 >=143, <1000 conflicts with hdf5 * and libhwloc >=211, <212
