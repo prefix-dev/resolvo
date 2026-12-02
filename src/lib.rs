@@ -84,9 +84,9 @@ pub trait Interner {
     }
 
     /// Like [`Self::display_merged_solvables`], but with enough detail to tell
-    /// apart groups that it would display the same, such as the build strings
-    /// of conda packages. Conflict reports use it only for those groups, e.g.
-    /// to show that `mpi 1.0 openmpi` conflicts with `mpi 1.0 mpich`.
+    /// apart solvables that it displays the same, such as two builds of one
+    /// version. Conflict reports use it only for lines that would otherwise
+    /// look the same as another line, or as the line they conflict with.
     fn display_merged_solvables_detailed(
         &self,
         solvables: &[Self::SolvableId],
