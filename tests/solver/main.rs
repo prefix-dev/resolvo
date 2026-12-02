@@ -465,6 +465,21 @@ fn test_unsat_no_candidates_for_child_1() {
     insta::assert_snapshot!(error);
 }
 
+// A provider may load only the candidates that match a requested
+// requirement, so a dependency on another version of a requested package has
+// no candidates. The report names the requested requirement as the one to
+// change (prefix-dev/resolvo#252).
+#[test]
+fn test_unsat_no_candidates_names_requested_requirement() {
+    let provider = BundleBoxProvider::from_packages(&[
+        ("asdf", 1, vec!["c 2"]),
+        ("c", 1, vec![]),
+        ("d", 1, vec![]),
+    ]);
+    let error = solve_unsat(provider, &["asdf", "c 1", "d"]);
+    insta::assert_snapshot!(error);
+}
+
 //
 #[test]
 fn test_unsat_no_candidates_for_child_2() {
@@ -483,6 +498,20 @@ fn test_unsat_no_candidates_distinct_requirements() {
         ("a", 3, vec!["b 42..43"]),
         ("a", 4, vec!["b 43..44"]),
     ]);
+    let error = solve_unsat(provider, &["a"]);
+    insta::assert_snapshot!(error);
+}
+
+// Builds of one version that each require a different missing `b` would print
+// the same line once per build, so they are reported together. `a 2` displays
+// differently and keeps its own line.
+#[test]
+fn test_unsat_no_candidates_merges_builds_of_the_same_version() {
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("a", Pack::new(3).with_build("x"), &["b 1..2"], &[]);
+    provider.add_package("a", Pack::new(3).with_build("y"), &["b 2..3"], &[]);
+    provider.add_package("a", Pack::new(3).with_build("z"), &["b 3..4"], &[]);
+    provider.add_package("a", Pack::new(2), &["b 5..6"], &[]);
     let error = solve_unsat(provider, &["a"]);
     insta::assert_snapshot!(error);
 }

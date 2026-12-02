@@ -1,0 +1,9 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+a * cannot be installed because there are no viable options:
+├─ a 3 | 3 | 3 would require
+│  └─ b >=1, <2 or 2 other b requirements, for which no candidates were found.
+└─ a 2 would require
+   └─ b >=5, <6, for which no candidates were found.
