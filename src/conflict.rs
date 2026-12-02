@@ -1005,17 +1005,6 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         names
     }
 
-    /// The installable candidates reported in the tree that have the same
-    /// name as `solvable_id`, i.e. the versions it cannot be installed next to.
-    fn installable_with_same_name(&self, solvable_id: I::SolvableId) -> Vec<I::SolvableId> {
-        let name = self.interner.solvable_name(solvable_id);
-        self.installable_set
-            .iter()
-            .filter_map(|&nx| self.graph.graph[nx].solvable())
-            .filter(|&s| s != solvable_id && self.interner.solvable_name(s) == name)
-            .collect()
-    }
-
     /// Writes which of the requested packages conflict with each other, the
     /// conclusion PubGrub ends with: the tree shows how, this names the
     /// requirements the user can change. A conflict links two requirements
@@ -1419,10 +1408,16 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             }
                             _ => None,
                         });
-                    let already_installed = graph.edges(candidate).any(|e| {
-                        e.weight()
-                            == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
-                    });
+                    // The versions of the same package this candidate cannot
+                    // be installed next to.
+                    let conflicting_versions: Vec<_> = graph
+                        .edges(candidate)
+                        .filter(|e| {
+                            e.weight()
+                                == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
+                        })
+                        .filter_map(|e| graph[e.target()].solvable())
+                        .collect();
                     let is_leaf = graph.edges(candidate).next().is_none();
 
                     if let Some(excluded_reason) = excluded {
@@ -1433,24 +1428,13 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         )?;
                     } else if is_leaf {
                         writeln!(f, "{indent}{version}")?;
-                    } else if already_installed {
-                        let others = solvable_id
-                            .solvable()
-                            .map(|s| self.installable_with_same_name(s))
-                            .unwrap_or_default();
-                        if others.is_empty() {
-                            writeln!(
-                                f,
-                                "{indent}{version}, which conflicts with the versions reported above."
-                            )?;
-                        } else {
-                            writeln!(
-                                f,
-                                "{indent}{version}, which conflicts with {}{}.",
-                                self.display_solvables(&others),
-                                reported_above(&others, &reported)
-                            )?;
-                        }
+                    } else if !conflicting_versions.is_empty() {
+                        writeln!(
+                            f,
+                            "{indent}{version}, which conflicts with {}{}.",
+                            self.display_solvables(&conflicting_versions),
+                            reported_above(&conflicting_versions, &reported)
+                        )?;
                     } else {
                         // A candidate can both require packages and constrain
                         // others; show both so a constraint is never reported
