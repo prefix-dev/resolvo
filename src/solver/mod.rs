@@ -1,4 +1,4 @@
-use std::{any::Any, fmt::Display};
+use std::{any::Any, fmt::Display, ops::ControlFlow};
 
 use ahash::{HashMap, HashSet};
 pub use cache::SolverCache;
@@ -246,14 +246,21 @@ pub(crate) struct SolverState<D: DependencyProvider> {
     /// [`variable_map::VariableOrigin::RequiresGate`].
     requires_aux_vars: HashMap<Requirement, VariableId>,
 
-    /// For each shared-requires gate, the requirers that imply it
-    /// (`(¬requirer ∨ gate)`) and the implication clause. The encoder forces the
-    /// gate true at its own (lazy, often higher) level, so a backtrack can
-    /// strand it (the implication is unit but watched literals never re-fire on
-    /// an unassignment); [`SolverState::force_stuck_gates`] uses this to
-    /// re-derive such gates. An [`IndexMap`] so the forcing order, and hence the
-    /// solution, stays deterministic.
-    requires_gate_requirers: IndexMap<VariableId, Vec<(VariableId, ClauseId)>, ahash::RandomState>,
+    /// Clauses added while one of their literals was already false.
+    /// Propagation never saw that assignment, so a backjump can leave such a
+    /// clause unit or false without anything noticing. This holds for the
+    /// clauses whose implied literal the encoder assigns itself, at its own
+    /// (lazy, often higher) level, and for clauses that conflicted when added.
+    /// [`SolverState::propagate_late_clause`] repairs them. Kept in creation
+    /// order so the repair order, and hence the solution, stays deterministic.
+    late_clauses: Vec<ClauseId>,
+
+    /// The lowest decision level the running [`Solver::run_sat`] may backjump
+    /// to: the level at which it installed its root or soft requirement. A
+    /// soft requirement is installed on top of an earlier solution, which a
+    /// backjump must not undo. A conflict at this level means the run's
+    /// solvable cannot be installed.
+    backjump_floor: u32,
 
     pub(crate) decision_tracker: DecisionTracker,
 
@@ -307,7 +314,8 @@ impl<D: DependencyProvider> Default for SolverState<D> {
             at_least_one_tracker: Default::default(),
             constrains_aux_vars: Default::default(),
             requires_aux_vars: Default::default(),
-            requires_gate_requirers: Default::default(),
+            late_clauses: Default::default(),
+            backjump_floor: 1,
             decision_tracker: Default::default(),
             name_activity: Default::default(),
             max_activity: 0.0,
@@ -604,6 +612,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             .unwrap_or(0);
 
         let mut level = starting_level;
+        self.state.backjump_floor = starting_level + 1;
         let mut new_solvables: Vec<(VariableId, ClauseId)> = Vec::new();
         let mut solvable_ids: Vec<SolvableIdOrRoot<D::SolvableId>> = Vec::new();
 
@@ -654,7 +663,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
                         level,
                         self.future_queue_mode,
                     )
-                    .encode([root_solvable]),
+                    .encode(root_solvable),
                 )?;
                 #[cfg(feature = "diagnostics")]
                 {
@@ -708,8 +717,61 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
 
             // Enter the solver loop, return immediately if no new assignments have been
             // made.
+            // Resolve dependencies, and propagate late clauses that a backjump
+            // left unit, else the requirement that depends on them would be
+            // silently dropped (see
+            // [`SolverState::propagate_late_clause`]). The repair also runs
+            // before deciding, because the decide queue cannot handle a
+            // requires clause that is false without propagation noticing.
             tracing::trace!("Level {}: Resolving dependencies", level);
-            level = self.resolve_dependencies(level)?;
+            let mut resolved = false;
+            let conflict = loop {
+                let step = match self.state.propagate_late_clause(level) {
+                    Ok(true) => {
+                        resolved = false;
+                        self.propagate_and_learn(level)
+                    }
+                    Ok(false) if resolved => break None,
+                    Ok(false) => {
+                        resolved = true;
+                        self.resolve_dependencies(level)
+                    }
+                    Err(clause_id) => {
+                        // Propagation reports a clause that becomes false
+                        // above `starting_level`, so this one is falsified by
+                        // decisions a restart keeps, unless this is the root
+                        // run, whose restart undoes everything.
+                        if starting_level == 0 && level > 1 {
+                            level = starting_level;
+                            self.state.decision_tracker.undo_until(starting_level);
+                            break Some(None);
+                        }
+                        break Some(Some(clause_id));
+                    }
+                };
+                match step {
+                    Ok(new_level) => level = new_level,
+                    Err(PropagationError::Conflict(_, _, clause_id)) => {
+                        break Some(Some(clause_id));
+                    }
+                    Err(PropagationError::Cancelled(value)) => {
+                        return Err(UnsolvableOrCancelled::Cancelled(value));
+                    }
+                }
+            };
+            match conflict {
+                None => {}
+                // Restart.
+                Some(None) => continue,
+                // The run's solvable cannot be installed.
+                Some(Some(clause_id)) => {
+                    return self.run_sat_process_unsolvable(
+                        root_solvable,
+                        starting_level,
+                        clause_id,
+                    );
+                }
+            }
             tracing::trace!("Level {}: Done resolving dependencies", level);
 
             // We have a partial solution. E.g. there is a solution that satisfies all the
@@ -745,17 +807,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             // conclude the solution is complete.
             let fired_conditions = self.state.fired_deferred_conditions();
 
-            // Re-derive shared-requires gates stranded by a backtrack, else the
-            // gated requirement would be silently dropped (see
-            // [`SolverState::force_stuck_gates`]).
-            let forced_stuck_gates = self.state.force_stuck_gates(level);
-
             if new_solvables.is_empty() && fired_conditions.is_empty() {
-                if forced_stuck_gates {
-                    // Only gates were repaired: loop to propagate and re-decide.
-                    continue;
-                }
-
                 // If no new literals were selected and no deferred conditions
                 // fired, this solution is complete and we can return.
                 tracing::trace!(
@@ -890,7 +942,11 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
     /// for which no concrete package has been picked yet. Then we pick the
     /// highest possible version for that package, or the favored version if
     /// it was provided by the user, and set its value to true.
-    fn resolve_dependencies(&mut self, mut level: u32) -> Result<u32, UnsolvableOrCancelled> {
+    ///
+    /// Returns the conflicting clause when a conflict occurs at
+    /// [`SolverState::backjump_floor`], so the run's solvable cannot be
+    /// installed.
+    fn resolve_dependencies(&mut self, mut level: u32) -> Result<u32, PropagationError> {
         loop {
             // Make a decision. If no decision could be made it means the problem is
             // satisfyable.
@@ -921,13 +977,13 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
                     level = new_level;
                     tracing::debug!("╘══ Propagation completed");
                 }
-                Err(UnsolvableOrCancelled::Cancelled(value)) => {
+                Err(error @ PropagationError::Cancelled(_)) => {
                     tracing::debug!("╘══ Propagation cancelled");
-                    return Err(UnsolvableOrCancelled::Cancelled(value));
+                    return Err(error);
                 }
-                Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
+                Err(error @ PropagationError::Conflict(..)) => {
                     tracing::debug!("╘══ Propagation resulted in a conflict");
-                    return Err(UnsolvableOrCancelled::Unsolvable(conflict));
+                    return Err(error);
                 }
             }
         }
@@ -1025,16 +1081,15 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
     /// Refer to the documentation of [`Solver::run_sat`] for details on the
     /// CDCL algorithm.
     ///
-    /// Returns the new level after this set-propagate-learn round, or a
-    /// [`Conflict`] if we discovered that the requested jobs are
-    /// unsatisfiable.
+    /// Returns the new level after this set-propagate-learn round, or the
+    /// conflicting clause if the run's solvable cannot be installed.
     fn set_propagate_learn(
         &mut self,
         mut level: u32,
         solvable: VariableId,
         _required_by: VariableId,
         clause_id: ClauseId,
-    ) -> Result<u32, UnsolvableOrCancelled> {
+    ) -> Result<u32, PropagationError> {
         level += 1;
 
         self.state
@@ -1045,14 +1100,14 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
         self.propagate_and_learn(level)
     }
 
-    fn propagate_and_learn(&mut self, mut level: u32) -> Result<u32, UnsolvableOrCancelled> {
+    fn propagate_and_learn(&mut self, mut level: u32) -> Result<u32, PropagationError> {
         loop {
             match self.propagate(level) {
                 Ok(()) => {
                     return Ok(level);
                 }
-                Err(PropagationError::Cancelled(value)) => {
-                    return Err(UnsolvableOrCancelled::Cancelled(value));
+                Err(error @ PropagationError::Cancelled(_)) => {
+                    return Err(error);
                 }
                 Err(PropagationError::Conflict(
                     conflicting_solvable,
@@ -1076,7 +1131,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
         conflicting_solvable: VariableId,
         attempted_value: bool,
         conflicting_clause: ClauseId,
-    ) -> Result<u32, Conflict> {
+    ) -> Result<u32, PropagationError> {
         #[cfg(feature = "diagnostics")]
         let learn_start = std::time::Instant::now();
         {
@@ -1103,7 +1158,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             );
         }
 
-        if level == 1 {
+        if level == self.state.backjump_floor {
             for decision in self.state.decision_tracker.stack() {
                 let clause_id = decision.derived_from;
                 let clause = self.state.clauses.kinds[clause_id.to_index()];
@@ -1129,7 +1184,11 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             {
                 self.state.propagation_counters.learn_duration += learn_start.elapsed();
             }
-            return Err(self.analyze_unsolvable(conflicting_clause));
+            return Err(PropagationError::Conflict(
+                conflicting_solvable,
+                attempted_value,
+                conflicting_clause,
+            ));
         }
 
         let (new_level, learned_clause_id, literal) =
@@ -1650,8 +1709,10 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             );
         }
 
-        // Should revert at most to the root level
-        let target_level = back_track_to.max(1);
+        // Revert at most to the level of the run's root or soft requirement.
+        // The learnt clause is still unit there: its other literals are false
+        // at lower levels.
+        let target_level = back_track_to.max(self.state.backjump_floor);
         self.state.decision_tracker.undo_until(target_level);
 
         self.decay_activity_scores();
@@ -1733,35 +1794,51 @@ impl<D: DependencyProvider> SolverState<D> {
         }
     }
 
-    /// Forces true every stranded shared-requires gate (unassigned, but with an
-    /// installed requirer that implies it), using the requirer's implication
+    /// Assigns the remaining literal of the first [`Self::late_clauses`]
+    /// entry that is unit (one unassigned literal, all others false), with the
     /// clause as the reason so conflict analysis stays correct. Returns whether
-    /// any were forced. Assigned gates are left alone (a false gate with an
-    /// installed requirer is a real conflict propagation already reports).
-    /// Forcing a gate never changes a requirer, so one in-place pass suffices.
-    pub(crate) fn force_stuck_gates(&mut self, level: u32) -> bool {
-        let Self {
-            requires_gate_requirers,
-            decision_tracker,
-            ..
-        } = self;
-
-        let mut forced_any = false;
-        for (&gate, requirers) in requires_gate_requirers.iter() {
-            if decision_tracker.assigned_value(gate).is_some() {
-                continue;
-            }
-            if let Some(&(_, reason)) = requirers
-                .iter()
-                .find(|&&(requirer, _)| decision_tracker.assigned_value(requirer) == Some(true))
-            {
-                decision_tracker
-                    .try_add_decision(Decision::new(gate, true, reason), level)
-                    .expect("a stuck gate is unassigned, so the decision cannot conflict");
-                forced_any = true;
+    /// a literal was assigned; the caller must propagate it before calling
+    /// this again, so that a clause this assignment falsifies is reported by
+    /// propagation rather than here.
+    ///
+    /// Returns the clause as an error when all of its literals are false, a
+    /// conflict propagation did not report.
+    pub(crate) fn propagate_late_clause(&mut self, level: u32) -> Result<bool, ClauseId> {
+        for &clause_id in &self.late_clauses {
+            let decisions = self.decision_tracker.map();
+            // `Break` once the clause is satisfied or has two unassigned
+            // literals; otherwise carries its unassigned literal, if any.
+            let unassigned = self.clauses.kinds[clause_id.to_index()].try_fold_literals(
+                &self.learnt_clauses,
+                &self.requirement_to_sorted_candidates,
+                &self.disjunctions,
+                None,
+                |unassigned: Option<Literal>, literal| match literal.eval(decisions) {
+                    Some(true) => ControlFlow::Break(()),
+                    Some(false) => ControlFlow::Continue(unassigned),
+                    None if unassigned.is_some() => ControlFlow::Break(()),
+                    None => ControlFlow::Continue(Some(literal)),
+                },
+            );
+            match unassigned {
+                ControlFlow::Break(()) => {}
+                ControlFlow::Continue(None) => return Err(clause_id),
+                ControlFlow::Continue(Some(literal)) => {
+                    self.decision_tracker
+                        .try_add_decision(
+                            Decision::new(
+                                literal.variable(),
+                                literal.satisfying_value(),
+                                clause_id,
+                            ),
+                            level,
+                        )
+                        .expect("the literal is unassigned, so the decision cannot conflict");
+                    return Ok(true);
+                }
             }
         }
-        forced_any
+        Ok(false)
     }
 
     /// Returns the `ConditionId`s of deferred requirements whose gating

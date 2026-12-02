@@ -333,19 +333,13 @@ impl Conflict {
                         );
                     }
                 }
-                Clause::AnyOf(selected, _variable) => {
-                    // No edge: at-least-one `AnyOf` clauses can never be false
-                    // (the selected variable is only ever propagated true), and
+                Clause::AnyOf(..) => {
+                    // No edge: an at-least-one variable only links a package to
+                    // the conditional requirements that test it, which the
+                    // graph shows as plain `Requires` edges (above), and
                     // requires-gate implications are represented by the
                     // `parent -> candidate` edges drawn from the gate's
                     // `Requires` clause above.
-                    if !matches!(
-                        state.variable_map.origin(*selected),
-                        VariableOrigin::RequiresGate(_)
-                    ) {
-                        let decision_map = solver.state.decision_tracker.map();
-                        debug_assert_ne!(selected.positive().eval(decision_map), Some(false));
-                    }
                 }
             }
         }
