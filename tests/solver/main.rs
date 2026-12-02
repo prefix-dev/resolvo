@@ -696,6 +696,23 @@ fn test_unsat_tells_apart_builds_of_the_same_version() {
 }
 
 #[test]
+fn test_unsat_refers_back_to_option_reported_by_sibling() {
+    // `p 1` is an option of `p *`, but it is also explained inside the
+    // subtree of its sibling `p 2`, which prints first. Its own line refers
+    // back to that instead of being dropped, which would leave the branch
+    // without a closing `└─`.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("p", 2, vec!["q"]),
+        ("p", 1, vec!["z 2..3"]),
+        ("q", 1, vec!["p 1..2"]),
+        ("z", 1, vec![]),
+        ("z", 2, vec![]),
+    ]);
+    let error = solve_unsat(provider, &["p", "z 1..2"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_blames_transitive_side() {
     // The directly requested `b` stays the fixed point of the explanation and
     // the versions that `a` needs through `c` are blamed, whatever the order

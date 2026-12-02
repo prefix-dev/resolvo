@@ -1,0 +1,18 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of z
+├─ z >=1, <2 can be installed with any of the following options:
+│  └─ z 1
+└─ p * cannot be installed because there are no viable options:
+   ├─ p 2 would require
+   │  └─ q *, which cannot be installed because there are no viable options:
+   │     └─ q 1 would require
+   │        └─ p >=1, <2, which cannot be installed because there are no viable options:
+   │           └─ p 1 would require
+   │              └─ z >=2, <3, which cannot be installed because there are no viable options:
+   │                 └─ z 2, which conflicts with z 1 reported above.
+   └─ p 1 (as reported above)
+The conflict comes from these requested packages:
+└─ p * conflicts with z >=1, <2
