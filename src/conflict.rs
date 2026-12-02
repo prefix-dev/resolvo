@@ -476,7 +476,11 @@ impl Conflict {
         solver: &'a Solver<D, RT>,
     ) -> DisplayUnsat<'a, D> {
         let graph = self.graph(solver);
-        DisplayUnsat::new(graph, solver.provider())
+        DisplayUnsat::new(
+            graph,
+            solver.provider(),
+            solver.state.unconditional_root_requirements.clone(),
+        )
     }
 }
 
@@ -742,8 +746,30 @@ impl<S: SolverId> ConflictGraph<S> {
             entry.push((node_id, candidate));
         }
 
+        // Groups that display the same and fail only because requirements on
+        // the same packages have no candidates, such as builds of one version
+        // that each pin a different build of a missing package, say nothing
+        // more on separate lines, so they merge too. Their requirements are
+        // reported together (see `DisplayUnsat::merged_missing_requirements`).
+        let mut groups = Vec::new();
+        let mut missing_groups: HashMap<_, Vec<_>> = HashMap::default();
+        for ((name, predecessors, _), group) in maybe_merge {
+            match self.missing_package_names(interner, &group) {
+                Some(missing_names) => {
+                    let ids: Vec<S> = group.iter().map(|&(_, candidate)| candidate).collect();
+                    let displayed = DisplayedAs::of(interner, &ids);
+                    missing_groups
+                        .entry((name, predecessors, missing_names, displayed))
+                        .or_default()
+                        .extend(group);
+                }
+                None => groups.push(group),
+            }
+        }
+        groups.extend(missing_groups.into_values());
+
         let mut merged_candidates = HashMap::default();
-        for m in maybe_merge.into_values() {
+        for m in groups {
             if m.len() > 1 {
                 let m = Rc::new(MergedConflictNode {
                     ids: m.into_iter().map(|(_, snd)| snd).collect(),
@@ -755,6 +781,36 @@ impl<S: SolverId> ConflictGraph<S> {
         }
 
         merged_candidates
+    }
+
+    /// When the only problem of every candidate in `group` is requirements
+    /// that have no candidates, the sorted names of the packages those
+    /// requirements are on.
+    fn missing_package_names(
+        &self,
+        interner: &impl Interner<SolvableId = S>,
+        group: &[(NodeIndex, S)],
+    ) -> Option<Vec<String>> {
+        let unresolved_node = self.unresolved_node?;
+        let mut names = Vec::new();
+        for &(node, _) in group {
+            let mut edges = self.graph.edges(node).peekable();
+            edges.peek()?;
+            for edge in edges {
+                let requirement = edge.weight().try_requires()?;
+                if edge.target() != unresolved_node {
+                    return None;
+                }
+                names.extend(requirement.version_sets(interner).map(|version_set| {
+                    interner
+                        .display_name(interner.version_set_name(version_set))
+                        .to_string()
+                }));
+            }
+        }
+        names.sort();
+        names.dedup();
+        Some(names)
     }
 
     fn get_installable_set(&self) -> HashSet<NodeIndex> {
@@ -982,11 +1038,20 @@ pub struct DisplayUnsat<'i, I: Interner> {
     /// Solvables whose group displays the same as another group of the
     /// conflict, so their lines need the detailed display.
     ambiguous: HashSet<I::SolvableId>,
+    /// The root requirements every solution must satisfy, which can rule out
+    /// all candidates of a requirement on the same package.
+    unconditional_root_requirements: Vec<VersionSetId>,
+    /// The graph node of each solvable in the conflict.
+    node_of: HashMap<I::SolvableId, NodeIndex>,
     interner: &'i I,
 }
 
 impl<'i, I: Interner> DisplayUnsat<'i, I> {
-    pub(crate) fn new(graph: ConflictGraph<I::SolvableId>, interner: &'i I) -> Self {
+    pub(crate) fn new(
+        graph: ConflictGraph<I::SolvableId>,
+        interner: &'i I,
+        unconditional_root_requirements: Vec<VersionSetId>,
+    ) -> Self {
         let merged_candidates = graph.simplify(interner);
         let installable_set = graph.get_installable_set();
         let missing_set = graph.get_missing_set();
@@ -1049,14 +1114,158 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             }
         }
 
+        let node_of = graph
+            .graph
+            .node_indices()
+            .filter_map(|nx| {
+                graph.graph[nx]
+                    .solvable()
+                    .map(|solvable_id| (solvable_id, nx))
+            })
+            .collect();
+
         Self {
             graph,
             merged_candidates,
             installable_set,
             missing_set,
             ambiguous,
+            unconditional_root_requirements,
+            node_of,
             interner,
         }
+    }
+
+    /// Writes the line for requirements that have no candidates. Several
+    /// requirements come from merged candidates that each require one of
+    /// them; all are on the same packages, so the first one stands for the
+    /// rest.
+    fn fmt_missing(
+        &self,
+        f: &mut Formatter<'_>,
+        indent: &str,
+        top_level: bool,
+        requirements: &[Requirement],
+    ) -> fmt::Result {
+        let Some(&first) = requirements.first() else {
+            return Ok(());
+        };
+        let mut req = first.display(self.interner).to_string();
+        if requirements.len() > 1 {
+            let names = first
+                .version_sets(self.interner)
+                .map(|version_set| {
+                    self.interner
+                        .display_name(self.interner.version_set_name(version_set))
+                        .to_string()
+                })
+                .unique()
+                .join(" or ");
+            req = format!(
+                "{req} or {} other {names} requirements",
+                requirements.len() - 1
+            );
+        }
+        // A requested requirement on the same package rules out any candidate
+        // outside of it, so name it as the one to change.
+        let compatible = self
+            .requested_alongside(first)
+            .map(|requested| format!(" that are compatible with the requested {requested}"))
+            .unwrap_or_default();
+        if top_level {
+            writeln!(f, "{indent}No candidates were found for {req}{compatible}.")
+        } else {
+            writeln!(
+                f,
+                "{indent}{req}, for which no candidates were found{compatible}."
+            )
+        }
+    }
+
+    /// For a group merged from candidates that each fail only because a
+    /// different requirement has no candidates, those requirements grouped by
+    /// the packages they are on, each group sorted by how it displays. `None`
+    /// when the candidates of the group share their requirements, which are
+    /// then reported as usual.
+    fn merged_missing_requirements(
+        &self,
+        group: &[I::SolvableId],
+    ) -> Option<Vec<Vec<Requirement>>> {
+        let unresolved_node = self.graph.unresolved_node?;
+        let mut per_candidate = Vec::new();
+        for solvable_id in group {
+            let mut requirements = Vec::new();
+            for edge in self.graph.graph.edges(*self.node_of.get(solvable_id)?) {
+                let requirement = edge.weight().try_requires()?;
+                if edge.target() != unresolved_node {
+                    return None;
+                }
+                requirements.push(requirement);
+            }
+            requirements.sort_unstable();
+            per_candidate.push(requirements);
+        }
+        if per_candidate.iter().all_equal() {
+            return None;
+        }
+
+        let mut by_names: Vec<(Vec<String>, Vec<Requirement>)> = Vec::new();
+        for requirement in per_candidate.into_iter().flatten().unique() {
+            let names: Vec<String> = requirement
+                .version_sets(self.interner)
+                .map(|version_set| {
+                    self.interner
+                        .display_name(self.interner.version_set_name(version_set))
+                        .to_string()
+                })
+                .sorted()
+                .dedup()
+                .collect();
+            match by_names.iter_mut().find(|(existing, _)| *existing == names) {
+                Some((_, requirements)) => requirements.push(requirement),
+                None => by_names.push((names, vec![requirement])),
+            }
+        }
+        Some(
+            by_names
+                .into_iter()
+                .sorted_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, requirements)| {
+                    requirements
+                        .into_iter()
+                        .sorted_by_cached_key(|requirement| {
+                            requirement.display(self.interner).to_string()
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// The unconditional root requirements, other than `requirement`, on a
+    /// package that `requirement` is on, displayed and joined with "and".
+    /// Providers often load only the records that match those requirements,
+    /// so they are what to change when `requirement` has no candidates.
+    fn requested_alongside(&self, requirement: Requirement) -> Option<String> {
+        let own: Vec<VersionSetId> = requirement.version_sets(self.interner).collect();
+        let names: HashSet<I::NameId> = own
+            .iter()
+            .map(|&version_set| self.interner.version_set_name(version_set))
+            .collect();
+        let requested: Vec<String> = self
+            .unconditional_root_requirements
+            .iter()
+            .filter(|version_set| {
+                !own.contains(version_set)
+                    && names.contains(&self.interner.version_set_name(**version_set))
+            })
+            .map(|&version_set| {
+                Requirement::Single(version_set)
+                    .display(self.interner)
+                    .to_string()
+            })
+            .collect();
+        (!requested.is_empty()).then(|| requested.join(" and "))
     }
 
     /// The group that `solvable_id` is printed in.
@@ -1255,6 +1464,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
     ) -> fmt::Result {
         pub enum DisplayOp {
             Requirement(Requirement, Vec<EdgeIndex>),
+            /// Requirements on the same packages that have no candidates,
+            /// one from each of the merged candidates that require them.
+            MissingRequirements(Vec<Requirement>),
             Candidate(NodeIndex),
             /// A `constrains` of the candidate node on the version set.
             Constraint(NodeIndex, VersionSetId, ConstraintLine),
@@ -1365,12 +1577,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             )?;
                         }
                     } else if missing {
-                        // No candidates for requirement
-                        if top_level {
-                            writeln!(f, "{indent}No candidates were found for {req}.")?;
-                        } else {
-                            writeln!(f, "{indent}{req}, for which no candidates were found.",)?;
-                        }
+                        self.fmt_missing(f, &indent, top_level, &[requirement])?;
                     } else if installable {
                         // Package can be installed (only mentioned for top-level requirements)
                         if top_level {
@@ -1432,6 +1639,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         }
                         stack.extend(children);
                     }
+                }
+                DisplayOp::MissingRequirements(requirements) => {
+                    self.fmt_missing(f, &indent, top_level, &requirements)?;
                 }
                 DisplayOp::Constraint(candidate, version_set_id, line) => {
                     let name = self
@@ -1562,27 +1772,42 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                                     indenter.push_level(),
                                 )
                             });
-                        let requirements = graph
-                            .edges(candidate)
-                            .filter_map(|e| e.weight().try_requires().map(|r| (r, e.id())))
-                            .chunk_by(|(requirement, _)| *requirement)
-                            .into_iter()
-                            .map(|(requirement, group)| {
-                                let edges: Vec<_> = group.map(|(_, e)| e).collect();
-                                (requirement, edges)
-                            })
-                            .sorted_by_key(|(_requirement, edges)| {
-                                edges.iter().any(|&edge| {
-                                    installable_nodes
-                                        .contains(&graph.edge_endpoints(edge).unwrap().1)
+                        let merged_missing = group
+                            .as_ref()
+                            .and_then(|group| self.merged_missing_requirements(&group.ids));
+                        let requirements: Vec<_> = match merged_missing {
+                            Some(missing) => missing
+                                .into_iter()
+                                .map(|requirements| {
+                                    (
+                                        DisplayOp::MissingRequirements(requirements),
+                                        indenter.push_level(),
+                                    )
                                 })
-                            })
-                            .map(|(requirement, edges)| {
-                                (
-                                    DisplayOp::Requirement(requirement, edges),
-                                    indenter.push_level(),
-                                )
-                            });
+                                .collect(),
+                            None => graph
+                                .edges(candidate)
+                                .filter_map(|e| e.weight().try_requires().map(|r| (r, e.id())))
+                                .chunk_by(|(requirement, _)| *requirement)
+                                .into_iter()
+                                .map(|(requirement, group)| {
+                                    let edges: Vec<_> = group.map(|(_, e)| e).collect();
+                                    (requirement, edges)
+                                })
+                                .sorted_by_key(|(_requirement, edges)| {
+                                    edges.iter().any(|&edge| {
+                                        installable_nodes
+                                            .contains(&graph.edge_endpoints(edge).unwrap().1)
+                                    })
+                                })
+                                .map(|(requirement, edges)| {
+                                    (
+                                        DisplayOp::Requirement(requirement, edges),
+                                        indenter.push_level(),
+                                    )
+                                })
+                                .collect(),
+                        };
 
                         match constraint_line {
                             ConstraintLine::AfterRequirements => {
