@@ -1,0 +1,14 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible
+└─ b * cannot be installed because there are no viable options:
+   ├─ b 2 would require
+   │  └─ c *, which cannot be installed because there are no viable options:
+   │     └─ c 1 would require
+   │        ├─ b >=2, <100, which cannot be installed (as reported above)
+   │        └─ b >=0, <2, which cannot be installed because there are no viable options:
+   │           └─ b 1 would require
+   │              └─ c *, which cannot be installed (as reported above)
+   └─ b 1 (as reported above)
