@@ -739,6 +739,26 @@ fn test_unsat_names_only_requirements_that_conflict() {
 }
 
 #[test]
+fn test_unsat_names_conflicts_through_different_dependency_ranges() {
+    // Every gcc build requires a different gcc_impl, but all of them rule
+    // out the newer pytorch's triton. pyarrow rules out the older pytorch.
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("gcc", 15, vec!["gcc_impl 15"]),
+        ("gcc", 16, vec!["gcc_impl 16"]),
+        ("gcc_impl", 15, vec![]),
+        ("gcc_impl", 16, vec![]),
+        ("pytorch", 1, vec!["protobuf 1"]),
+        ("pytorch", 2, vec!["triton"]),
+        ("pyarrow", 1, vec!["protobuf 2"]),
+        ("protobuf", 1, vec![]),
+        ("protobuf", 2, vec![]),
+    ]);
+    provider.add_package("triton", 1.into(), &[], &["gcc_impl 0..15"]);
+    let error = solve_unsat(provider, &["pytorch", "pyarrow", "gcc"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_closes_branch_when_option_reported_above() {
     // python 6 is explained under `x 2`, so of the options of `python 6..8`
     // only python 7 is printed, and it must close the branch.
