@@ -617,6 +617,20 @@ fn test_unsat_shared_dependency_reported_once() {
 }
 
 #[test]
+fn test_unsat_cyclic_dependencies() {
+    // Shape of conda/rattler#3194: every b requires c, and c requires b in two
+    // ranges that rule each other out. Following requirements through the
+    // cycle must end, and the report must still name both ranges.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("b", 1, vec!["c"]),
+        ("b", 2, vec!["c"]),
+        ("c", 1, vec!["b 2..100", "b 0..2"]),
+    ]);
+    let error = solve_unsat(provider, &["b"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_names_every_root_requirement_involved() {
     // Shape of prefix-dev/resolvo#252: the user pins libhwloc, and the only
     // mpich build that avoids the old libgfortran needs a newer libhwloc. The
