@@ -148,12 +148,16 @@ impl Interner for SudokuProvider {
         format!("r{}c{}={}", row, col, record.record)
     }
 
-    fn display_merged_solvables(&self, solvables: &[SolvableId]) -> impl Display + '_ {
-        solvables
-            .iter()
-            .map(|&id| self.display_solvable(id).to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+    fn display_merged_solvables<'a>(&'a self, solvables: &'a [SolvableId]) -> impl Display + 'a {
+        fmt::from_fn(move |f| {
+            for (index, &id) in solvables.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{}", self.display_solvable(id))?;
+            }
+            Ok(())
+        })
     }
 
     fn display_name(&self, name: NameId) -> impl Display + '_ {
