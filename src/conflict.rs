@@ -355,7 +355,8 @@ impl Conflict {
         // asked for most directly is the fixed point of the explanation, and
         // the report shows the chain of dependencies that clashes with it.
         // Of equally close versions, the one the provider prefers is kept, so
-        // the blame does not depend on the order of the specs.
+        // the blame does not depend on the order of the specs, together with
+        // the versions that satisfy the same requirements.
         let depth = Self::requires_depths(&graph, root_node);
         let depth_of = |nx: &NodeIndex| depth.get(nx).copied().unwrap_or(usize::MAX);
         for group in forbid_groups.into_values() {
@@ -379,12 +380,35 @@ impl Conflict {
             else {
                 continue;
             };
-            for &blamed in group.iter().filter(|&&nx| nx != kept) {
-                graph.add_edge(
-                    blamed,
-                    kept,
-                    ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances),
-                );
+            // The requirements that bring the kept version closest to the
+            // root. Every other version that satisfies all of them is just as
+            // much what the user asked for, so it is kept too instead of being
+            // reported as a conflict with the preferred one.
+            let shortest_requirements: Vec<_> = graph
+                .edges_directed(kept, Direction::Incoming)
+                .filter(|e| depth_of(&e.source()).checked_add(1) == Some(closest_depth))
+                .filter_map(|e| e.weight().try_requires().map(|r| (e.source(), r)))
+                .collect();
+            let satisfies_all = |nx: NodeIndex| {
+                shortest_requirements.iter().all(|&(parent, requirement)| {
+                    graph
+                        .edges_connecting(parent, nx)
+                        .any(|e| e.weight().try_requires() == Some(requirement))
+                })
+            };
+            let kept_versions: Vec<_> = group
+                .iter()
+                .copied()
+                .filter(|&nx| nx == kept || satisfies_all(nx))
+                .collect();
+            for &blamed in group.iter().filter(|nx| !kept_versions.contains(nx)) {
+                for &kept in &kept_versions {
+                    graph.add_edge(
+                        blamed,
+                        kept,
+                        ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances),
+                    );
+                }
             }
         }
 
