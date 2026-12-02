@@ -2,16 +2,18 @@
 source: tests/solver/main.rs
 expression: error
 ---
-The following packages are incompatible because they require conflicting versions of a
-├─ a >=2, <4 cannot be installed because there are no viable options:
-│  ├─ a 3 x would require
-│  │  └─ d >=2, <3, which cannot be installed because there are no viable options:
-│  │     └─ d 2 would require
-│  │        └─ a >=1, <2, which cannot be installed because there are no viable options:
-│  │           └─ a 1, which conflicts with a 3 x reported above.
-│  └─ a 2 y | 3 y, which conflicts with a 3 x reported above.
-└─ d * cannot be installed because there are no viable options:
-   └─ d 3 would require
-      └─ a >=1, <2, which cannot be installed (as reported above)
+The following packages are incompatible because they require conflicting versions of a and d
+├─ b >=2, <3 cannot be installed because there are no viable options:
+│  ├─ b 2 x would require
+│  │  └─ a >=1, <2, which cannot be installed because there are no viable options:
+│  │     └─ a 1, which conflicts with a 3 x.
+│  └─ b 2 y would constrain
+│     └─ a >=1, <2, which conflicts with a 2 x | 3 y
+└─ d >=2, <3 cannot be installed because there are no viable options:
+   └─ d 2 would require
+      └─ a >=2, <4, which cannot be installed because there are no viable options:
+         ├─ a 3 x would constrain
+         │  └─ d >=1, <2, which conflicts with d 2 reported above
+         └─ a 2 x | 3 y, which conflicts with a 3 x reported above.
 The conflict comes from these requested packages:
-└─ a >=2, <4 conflicts with d *
+└─ b >=2, <3 conflicts with d >=2, <3

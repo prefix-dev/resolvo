@@ -683,16 +683,17 @@ fn test_unsat_closes_branch_when_option_reported_above() {
 #[test]
 fn test_unsat_tells_apart_builds_of_the_same_version() {
     // `a 3 x` and `a 3 y` print the same without their builds. The line for
-    // `a 2 y | 3 y` names `a 3 x` as its partner, so both need the builds,
+    // `a 2 x | 3 y` names `a 3 x` as its partner, so both need the builds,
     // even though neither line's text matches the other as a whole.
     let mut provider = BundleBoxProvider::new();
-    provider.add_package("a", Pack::new(1).with_build("y"), &[], &[]);
-    provider.add_package("a", Pack::new(2).with_build("y"), &[], &[]);
-    provider.add_package("a", Pack::new(3).with_build("x"), &["d 2..3"], &[]);
+    provider.add_package("a", Pack::new(1).with_build("x"), &[], &[]);
+    provider.add_package("a", Pack::new(2).with_build("x"), &[], &[]);
+    provider.add_package("a", Pack::new(3).with_build("x"), &[], &["d 1..2"]);
     provider.add_package("a", Pack::new(3).with_build("y"), &[], &[]);
-    provider.add_package("d", Pack::new(2), &["a 1..2"], &[]);
-    provider.add_package("d", Pack::new(3), &["a 1..2"], &[]);
-    let error = solve_unsat(provider, &["a 2..4", "d"]);
+    provider.add_package("b", Pack::new(2).with_build("x"), &["a 1..2"], &[]);
+    provider.add_package("b", Pack::new(2).with_build("y"), &[], &["a 1..2"]);
+    provider.add_package("d", Pack::new(2), &["a 2..4"], &[]);
+    let error = solve_unsat(provider, &["b 2..3", "d 2..3"]);
     insta::assert_snapshot!(error);
 }
 
@@ -716,9 +717,33 @@ fn test_unsat_blames_transitive_side() {
     let first = solve_unsat(provider(), &["a", "b 0..3"]);
     let second = solve_unsat(provider(), &["b 0..3", "a"]);
     for error in [&first, &second] {
-        assert!(error.contains("b 5, which conflicts with b 1"), "{error}");
-        assert!(error.contains("b 6, which conflicts with b 1"), "{error}");
-        assert!(!error.contains("b 1, which conflicts"), "{error}");
+        assert!(error.contains("b 5, which conflicts with b 2"), "{error}");
+        assert!(error.contains("b 6, which conflicts with b 2"), "{error}");
+        assert!(!error.contains("b 2, which conflicts"), "{error}");
+    }
+}
+
+#[test]
+fn test_unsat_blame_does_not_depend_on_spec_order() {
+    // Both specs are requested directly, so neither is closer to the root.
+    // The version the provider prefers, `a 4`, is kept whatever the order of
+    // the specs. Before, the side that was blamed swapped with the specs.
+    let provider = || {
+        BundleBoxProvider::from_packages(&[
+            ("a", 1, vec![]),
+            ("a", 2, vec![]),
+            ("a", 3, vec![]),
+            ("a", 4, vec![]),
+        ])
+    };
+    let first = solve_unsat(provider(), &["a 0..3", "a 3..5"]);
+    let second = solve_unsat(provider(), &["a 3..5", "a 0..3"]);
+    for error in [&first, &second] {
+        assert!(
+            error.contains("a 1 | 2, which conflicts with a 4"),
+            "{error}"
+        );
+        assert!(!error.contains("a 3 | 4, which conflicts"), "{error}");
     }
 }
 

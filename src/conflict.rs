@@ -354,13 +354,28 @@ impl Conflict {
         // to the root is kept and the others are blamed: the version the user
         // asked for most directly is the fixed point of the explanation, and
         // the report shows the chain of dependencies that clashes with it.
-        // Ties keep the latest candidate in clause order.
+        // Of equally close versions, the one the provider prefers is kept, so
+        // the blame does not depend on the order of the specs.
         let depth = Self::requires_depths(&graph, root_node);
+        let depth_of = |nx: &NodeIndex| depth.get(nx).copied().unwrap_or(usize::MAX);
         for group in forbid_groups.into_values() {
-            let Some(&kept) = group
+            let Some(closest_depth) = group.iter().map(depth_of).min() else {
+                continue;
+            };
+            let mut closest: Vec<D::SolvableId> = group
                 .iter()
-                .rev()
-                .min_by_key(|nx| depth.get(nx).copied().unwrap_or(usize::MAX))
+                .filter(|nx| depth_of(nx) == closest_depth)
+                .filter_map(|&nx| graph[nx].solvable())
+                .collect();
+            solver.async_runtime.block_on(
+                solver
+                    .provider()
+                    .sort_candidates(&solver.cache, &mut closest),
+            );
+            let Some(kept) = closest
+                .first()
+                .and_then(|&solvable| nodes.get(&SolvableIdOrRoot::from(solvable)))
+                .copied()
             else {
                 continue;
             };
