@@ -8,6 +8,9 @@ pub struct Pack {
     pub version: u32,
     pub unknown_deps: bool,
     pub cancel_during_get_dependencies: bool,
+    /// Tells apart candidates of the same version, like a conda build string.
+    /// Only the detailed display shows it.
+    pub build: Option<&'static str>,
 }
 
 impl Pack {
@@ -16,6 +19,7 @@ impl Pack {
             version,
             unknown_deps: false,
             cancel_during_get_dependencies: false,
+            build: None,
         }
     }
 
@@ -26,6 +30,11 @@ impl Pack {
 
     pub fn cancel_during_get_dependencies(mut self) -> Pack {
         self.cancel_during_get_dependencies = true;
+        self
+    }
+
+    pub fn with_build(mut self, build: &'static str) -> Pack {
+        self.build = Some(build);
         self
     }
 }

@@ -1,0 +1,17 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of a
+├─ a >=2, <4 cannot be installed because there are no viable options:
+│  ├─ a 3 x would require
+│  │  └─ d >=2, <3, which cannot be installed because there are no viable options:
+│  │     └─ d 2 would require
+│  │        └─ a >=1, <2, which cannot be installed because there are no viable options:
+│  │           └─ a 1, which conflicts with a 3 x reported above.
+│  └─ a 2 y | 3 y, which conflicts with a 3 x reported above.
+└─ d * cannot be installed because there are no viable options:
+   └─ d 3 would require
+      └─ a >=1, <2, which cannot be installed (as reported above)
+The conflict comes from these requested packages:
+└─ a >=2, <4 conflicts with d *

@@ -913,29 +913,61 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let installable_set = graph.get_installable_set();
         let missing_set = graph.get_missing_set();
 
-        // Group the displayed lines by their text; groups that share a text
-        // are different candidates that would otherwise look identical.
+        // Candidates that display the same as another candidate of the
+        // conflict need the detailed display. That is the case for groups
+        // with the same text, and for a line that conflicts with a version it
+        // seems to contain, such as `a 2 | 3, which conflicts with a 3` when
+        // the two `a 3` are different builds.
+        let group_of = |solvable_id: I::SolvableId| {
+            merged_candidates
+                .get(&solvable_id)
+                .map_or_else(|| vec![solvable_id], |merged| merged.ids.clone())
+        };
         let mut by_text: HashMap<String, Vec<Vec<I::SolvableId>>> = HashMap::default();
         let mut seen = HashSet::new();
         for nx in graph.graph.node_indices() {
             let Some(solvable_id) = graph.graph[nx].solvable() else {
                 continue;
             };
-            let group = merged_candidates
-                .get(&solvable_id)
-                .map_or_else(|| vec![solvable_id], |merged| merged.ids.clone());
+            let group = group_of(solvable_id);
             if !seen.insert(group[0]) {
                 continue;
             }
             let text = interner.display_merged_solvables(&group).to_string();
             by_text.entry(text).or_default().push(group);
         }
-        let ambiguous = by_text
+        let mut ambiguous: HashSet<_> = by_text
             .into_values()
             .filter(|groups| groups.len() > 1)
             .flatten()
             .flatten()
             .collect();
+        // The texts of the single candidates of each group, by its first id.
+        let mut group_texts: HashMap<I::SolvableId, HashSet<String>> = HashMap::default();
+        for e in graph.graph.edge_references() {
+            if e.weight() != &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) {
+                continue;
+            }
+            let (Some(source), Some(target)) = (
+                graph.graph[e.source()].solvable(),
+                graph.graph[e.target()].solvable(),
+            ) else {
+                continue;
+            };
+            let (source_group, target_group) = (group_of(source), group_of(target));
+            for group in [&source_group, &target_group] {
+                group_texts.entry(group[0]).or_insert_with(|| {
+                    group
+                        .iter()
+                        .map(|&s| interner.display_merged_solvables(&[s]).to_string())
+                        .collect()
+                });
+            }
+            if !group_texts[&source_group[0]].is_disjoint(&group_texts[&target_group[0]]) {
+                ambiguous.extend(source_group);
+                ambiguous.extend(target_group);
+            }
+        }
 
         Self {
             graph,

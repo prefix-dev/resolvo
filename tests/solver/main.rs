@@ -681,6 +681,22 @@ fn test_unsat_closes_branch_when_option_reported_above() {
 }
 
 #[test]
+fn test_unsat_tells_apart_builds_of_the_same_version() {
+    // `a 3 x` and `a 3 y` print the same without their builds. The line for
+    // `a 2 y | 3 y` names `a 3 x` as its partner, so both need the builds,
+    // even though neither line's text matches the other as a whole.
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("a", Pack::new(1).with_build("y"), &[], &[]);
+    provider.add_package("a", Pack::new(2).with_build("y"), &[], &[]);
+    provider.add_package("a", Pack::new(3).with_build("x"), &["d 2..3"], &[]);
+    provider.add_package("a", Pack::new(3).with_build("y"), &[], &[]);
+    provider.add_package("d", Pack::new(2), &["a 1..2"], &[]);
+    provider.add_package("d", Pack::new(3), &["a 1..2"], &[]);
+    let error = solve_unsat(provider, &["a 2..4", "d"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_blames_transitive_side() {
     // The directly requested `b` stays the fixed point of the explanation and
     // the versions that `a` needs through `c` are blamed, whatever the order

@@ -332,6 +332,23 @@ impl Interner for BundleBoxProvider {
         format!("{name} {}", versions.format(" | "))
     }
 
+    fn display_merged_solvables_detailed(&self, solvables: &[SolvableId]) -> impl Display + '_ {
+        if solvables.is_empty() {
+            return "".to_string();
+        }
+
+        let name = self.display_name(self.pool.resolve_solvable(solvables[0]).name);
+        let versions = solvables
+            .iter()
+            .map(|&s| self.pool.resolve_solvable(s).record)
+            .sorted()
+            .map(|pack| match pack.build {
+                Some(build) => format!("{} {build}", pack.version),
+                None => pack.version.to_string(),
+            });
+        format!("{name} {}", versions.format(" | "))
+    }
+
     fn display_name(&self, name: NameId) -> impl Display + '_ {
         self.pool.resolve_package_name(name).clone()
     }
