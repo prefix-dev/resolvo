@@ -70,6 +70,16 @@ impl<D: DependencyProvider> SolverCache<D> {
         &self.provider
     }
 
+    /// Returns already fetched candidates without starting a provider request.
+    pub(crate) fn cached_candidates(
+        &self,
+        package_name: D::NameId,
+    ) -> Option<&Candidates<D::SolvableId>> {
+        self.package_name_to_candidates
+            .get(package_name)
+            .map(|id| &self.candidates[id])
+    }
+
     /// Returns the candidates for the package with the given name. This will
     /// either ask the [`DependencyProvider`] for the entries or a cached
     /// value.

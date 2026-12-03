@@ -2,14 +2,15 @@ use std::{any::Any, collections::VecDeque};
 
 use super::{SolverState, clause::WatchedLiterals, conditions};
 use crate::{
-    Candidates, ConditionId, ConditionalRequirement, DenseIndex, Dependencies, DependencyProvider,
-    Requirement, SolverCache, StringId, VariableId, VersionSetId,
+    Candidates, Condition, ConditionId, ConditionalRequirement, DenseIndex, Dependencies,
+    DependencyProvider, Requirement, SolverCache, StringId, VariableId, VersionSetId,
     internal::{id::ClauseId, solver_id::SolvableIdOrRoot},
     solver::{
         conditions::{DeferredConjunct, DeferredRequirement, Disjunction},
         decision::Decision,
+        variable_map::VariableOrigin,
     },
-    solver_id::{IdMap, IdSet},
+    solver_id::IdSet,
     utils::IndexedSet,
 };
 use futures::{
@@ -27,7 +28,7 @@ pub(super) enum FutureQueueMode {
     PendingCapable,
 }
 
-type RequirementCondition<'a, S> = Option<(ConditionId, Vec<Vec<DisjunctionComplement<'a, S>>>)>;
+type RequirementCondition<'a, S> = Option<(ConditionId, Vec<Vec<ConjunctData<'a, S>>>)>;
 
 /// Fetches each version set's sorted candidates while avoiding `try_join_all`'s
 /// per-future bookkeeping for the overwhelmingly common single-version-set case.
@@ -94,8 +95,8 @@ pub(crate) struct Encoder<'a, 'cache, D: DependencyProvider> {
     /// Requirements whose candidates this encoder registered as forbid targets.
     forbid_registered_requirements: ahash::HashSet<Requirement>,
 
-    /// A set of packages that should have an at-least-once tracker.
-    new_at_least_one_packages: IndexMap<D::NameId, VariableId, ahash::RandomState>,
+    /// Packages whose presence helpers also need links from older variables.
+    new_presence_packages: ahash::HashSet<D::NameId>,
 
     /// Results from futures that completed immediately during `queue_future`.
     pending_results: VecDeque<Result<TaskResult<'cache, D>, Box<dyn Any>>>,
@@ -111,6 +112,8 @@ enum TaskResult<'a, D: DependencyProvider> {
     /// encoder uses this to decide whether to load the requirement's
     /// candidates eagerly or defer them until the condition fires.
     ConditionData(ConditionDataAvailable<'a, D::SolvableId>),
+    /// Remaining implications of a condition that rejected a selected candidate.
+    RejectedCondition(&'a [D::SolvableId]),
     RequirementCandidates(RequirementCandidatesAvailable<'a, D>),
     ConstraintCandidates(ConstraintCandidatesAvailable<'a, D::SolvableId>),
 }
@@ -129,8 +132,7 @@ struct CandidatesAvailable<'a, D: DependencyProvider> {
 
 /// Result of querying the condition data for a conditional requirement. The
 /// data is split per disjunct of the condition's DNF; each disjunct carries
-/// both the matching candidates (for the fire check) and the complement
-/// candidates (for the requires-clause literals).
+/// the matching candidates for both the fire check and the requires clause.
 struct ConditionDataAvailable<'a, S> {
     solvable_id: SolvableIdOrRoot<S>,
     requirement: ConditionalRequirement,
@@ -139,20 +141,16 @@ struct ConditionDataAvailable<'a, S> {
 }
 
 /// One disjunct of a condition's DNF resolved against the cache: each conjunct
-/// VS has its matching candidates (used to decide if the disjunct currently
-/// holds) and its complement representation (used to build the requires
-/// clause).
+/// has its version set and matching candidates.
 struct DisjunctData<'a, S> {
     conjuncts: Vec<ConjunctData<'a, S>>,
 }
 
 struct ConjunctData<'a, S> {
-    /// Candidates of the package matching the conjunct's version set. Used
-    /// for the fire check; the version set itself is carried inside the
-    /// complement form below for the encoding step.
+    /// The version set whose candidates make this conjunct hold.
+    version_set: VersionSetId,
+    /// Candidates of the package matching the conjunct's version set.
     matching: &'a [S],
-    /// The complement form used for the requires-clause literals.
-    complement: DisjunctionComplement<'a, S>,
 }
 
 /// Result of querying candidates for a particular requirement.
@@ -164,12 +162,6 @@ struct RequirementCandidatesAvailable<'a, D: DependencyProvider> {
     /// disjuncts that should be encoded right now. For an unconditional
     /// requirement this is `None`.
     condition: RequirementCondition<'a, D::SolvableId>,
-}
-
-/// The complement of a solvables that match aVersionSet or an empty set.
-enum DisjunctionComplement<'a, S> {
-    Solvables(VersionSetId, &'a [S]),
-    Empty(VersionSetId),
 }
 
 /// Result of querying candidates for a particular constraint.
@@ -208,8 +200,8 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             pending_forbid_clauses: IndexMap::default(),
             forbid_seen: IndexedSet::default(),
             forbid_registered_requirements: ahash::HashSet::default(),
+            new_presence_packages: ahash::HashSet::default(),
             level,
-            new_at_least_one_packages: IndexMap::default(),
             pending_results: VecDeque::new(),
             future_queue_mode,
         }
@@ -249,11 +241,9 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         mut self,
         root: SolvableIdOrRoot<D::SolvableId>,
     ) -> Result<Vec<ClauseId>, Box<dyn Any>> {
-        // A soft requirement is installed without a requires clause, so give it
-        // the forbid-multiple and at-least-one clauses that a requires clause
-        // gives its candidates. Without them, another version of the package
-        // could be installed too, and conditions on the package would not see
-        // it.
+        // A soft requirement is installed without a requires clause, so register
+        // its forbid-multiple clauses explicitly. Presence helpers are linked
+        // separately, including for packages that allow multiple versions.
         if let Some(solvable) = root.solvable() {
             let name_id = self.cache.provider().solvable_name(solvable);
             let variable = self.state.variable_map.intern_solvable(solvable);
@@ -298,7 +288,7 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         }
 
         self.add_pending_forbid_clauses();
-        self.add_pending_at_least_one_clauses();
+        self.add_presence_clauses();
 
         // A conflicting clause has no valid watches. A restart that keeps the
         // literals falsifying it (the earlier solution of a soft requirement)
@@ -317,6 +307,17 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             TaskResult::Dependencies(dependencies) => self.on_dependencies_available(dependencies),
             TaskResult::Candidates(candidates) => self.on_candidates_available(candidates),
             TaskResult::ConditionData(data) => self.on_condition_data_available(data),
+            TaskResult::RejectedCondition(candidates) => {
+                for &candidate in candidates {
+                    let gates = self.state.pending_condition_implications.take(candidate);
+                    if !gates.is_empty() {
+                        let variable = self.state.variable_map.intern_solvable(candidate);
+                        for gate in gates {
+                            self.add_gate_implication(gate, variable);
+                        }
+                    }
+                }
+            }
             TaskResult::RequirementCandidates(candidates) => {
                 self.on_requirement_candidates_available(candidates)
             }
@@ -527,37 +528,17 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         let mut conditions = Vec::with_capacity(condition.as_ref().map_or(0, |(_, dnf)| dnf.len()));
         if let Some((condition, dnf)) = condition {
             for disjunctions in dnf {
-                let mut disjunction_literals = Vec::new();
-                for disjunction_complement in disjunctions {
-                    match disjunction_complement {
-                        DisjunctionComplement::Solvables(version_set, solvables) => {
-                            let name_id = self.cache.provider().version_set_name(version_set);
-                            disjunction_literals.reserve(solvables.len());
-                            for &solvable in solvables {
-                                let variable = self.state.variable_map.intern_solvable(solvable);
-                                disjunction_literals.push(variable.positive());
-                                self.register_forbid_target(name_id, variable);
-                            }
-                        }
-                        DisjunctionComplement::Empty(version_set) => {
-                            let name_id = self.cache.provider().version_set_name(version_set);
-                            let at_least_one_of_var =
-                                match self.state.at_least_one_tracker.get(name_id).or_else(|| {
-                                    self.new_at_least_one_packages.get(&name_id).copied()
-                                }) {
-                                    Some(variable) => variable,
-                                    None => {
-                                        let variable = self
-                                            .state
-                                            .variable_map
-                                            .alloc_at_least_one_variable(name_id);
-                                        self.new_at_least_one_packages.insert(name_id, variable);
-                                        variable
-                                    }
-                                };
-                            disjunction_literals.push(at_least_one_of_var.negative());
-                        }
-                    }
+                let disjunction_literals: Vec<_> = disjunctions
+                    .into_iter()
+                    .map(|conjunct| self.condition_variable(conjunct).negative())
+                    // The clause already contains ¬parent. A singleton
+                    // condition on the parent adds no further restriction.
+                    .filter(|literal| literal.variable() != variable)
+                    .collect();
+
+                if disjunction_literals.is_empty() {
+                    conditions.push(None);
+                    continue;
                 }
 
                 let disjunction_id = self.state.disjunctions.alloc(Disjunction {
@@ -627,6 +608,103 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         }
     }
 
+    /// Returns a variable implied by any matching candidate. Singletons use
+    /// the candidate itself; larger sets share one helper and its implications.
+    /// Only fired conditions reach this method, so the set is nonempty.
+    /// See [`super::conditions`] for why the reverse implication is unnecessary.
+    fn condition_variable(&mut self, conjunct: ConjunctData<'cache, D::SolvableId>) -> VariableId {
+        if let [candidate] = conjunct.matching {
+            return self.state.variable_map.intern_solvable(*candidate);
+        }
+        if let Some(&variable) = self.state.condition_variables.get(&conjunct.version_set) {
+            return variable;
+        }
+
+        // Matching candidates have already populated the package cache. Only
+        // inspect it when encoding a fired condition, not for dormant conditions.
+        let name = self.cache.provider().version_set_name(conjunct.version_set);
+        let candidates = self
+            .cache
+            .cached_candidates(name)
+            .expect("matching candidates require cached package candidates");
+        if conjunct.matching.len() == candidates.candidates.len() {
+            if let Some(&variable) = self.state.presence_variables.get(&name) {
+                return variable;
+            }
+            let variable = self
+                .state
+                .variable_map
+                .alloc_condition_variable(conjunct.version_set);
+            self.state.presence_variables.insert(name, variable);
+            self.new_presence_packages.insert(name);
+            return variable;
+        }
+
+        debug_assert!(!conjunct.matching.is_empty());
+        let variable = self
+            .state
+            .variable_map
+            .alloc_condition_variable(conjunct.version_set);
+        self.state
+            .condition_variables
+            .insert(conjunct.version_set, variable);
+        for &candidate in conjunct.matching {
+            if let Some(candidate_variable) = self.state.variable_map.lookup_solvable(candidate)
+                && self
+                    .state
+                    .decision_tracker
+                    .assigned_value(candidate_variable)
+                    == Some(true)
+            {
+                self.add_gate_implication(variable, candidate_variable);
+            } else {
+                self.state
+                    .pending_condition_implications
+                    .push(candidate, variable);
+            }
+        }
+        variable
+    }
+
+    /// Links package-presence helpers to allocated, enumerated candidates,
+    /// including soft requirements and multi-version packages. New helpers also
+    /// need older variables; existing helpers only need newly allocated variables.
+    fn add_presence_clauses(&mut self) {
+        let previous_count = self.state.presence_linked_variables;
+        let variable_count = self.state.variable_map.count();
+        if !self.state.presence_variables.is_empty() {
+            let start = if self.new_presence_packages.is_empty() {
+                previous_count
+            } else {
+                0
+            };
+            for index in start..variable_count {
+                let variable = VariableId::from_index(index);
+                if let Some(candidate) = variable.as_solvable(&self.state.variable_map) {
+                    let name = self.cache.provider().solvable_name(candidate);
+                    if (index >= previous_count || self.new_presence_packages.contains(&name))
+                        && let Some(&gate) = self.state.presence_variables.get(&name)
+                    {
+                        // Explicit soft requests can bypass the provider's
+                        // lists. A presence helper requires cached candidates.
+                        if self.state.soft_candidates.contains(candidate)
+                            && !self
+                                .cache
+                                .cached_candidates(name)
+                                .expect("presence helpers require cached package candidates")
+                                .candidates
+                                .contains(&candidate)
+                        {
+                            continue;
+                        }
+                        self.add_gate_implication(gate, variable);
+                    }
+                }
+            }
+        }
+        self.state.presence_linked_variables = variable_count;
+    }
+
     /// Encodes an unconditional requirement `parent -> (c1 ∨ ... ∨ cN)` through
     /// a per-requirement gate variable (see
     /// [`super::variable_map::VariableOrigin::RequiresGate`]), so the (often huge)
@@ -682,6 +760,12 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             }
         };
 
+        self.add_gate_implication(gate, parent);
+    }
+
+    /// Encodes a solvable's implication to a gate, honoring existing
+    /// assignments and retaining the reason for repair after backtracking.
+    fn add_gate_implication(&mut self, gate: VariableId, parent: VariableId) {
         // The implication `parent -> gate`, encoded as the binary clause
         // `(gate ∨ ¬parent)` (the `AnyOf` shape).
         let (watched_literals, kind) = WatchedLiterals::any_of(gate, parent);
@@ -697,11 +781,31 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             (Some(true), Some(false)) => {
                 // The requirer is installed but the gate is already false.
                 self.conflicting_clauses.push(clause_id);
+                // Reject the remaining matching candidates together after
+                // backtracking, rather than rediscovering this conflict once
+                // per version. Matching candidates are already cached.
+                // Presence helpers already link every allocated candidate.
+                if let VariableOrigin::Condition(version_set) = self.state.variable_map.origin(gate)
+                    && self
+                        .state
+                        .presence_variables
+                        .get(&self.cache.provider().version_set_name(version_set))
+                        != Some(&gate)
+                {
+                    let cache = self.cache;
+                    self.queue_future(async move {
+                        Ok(TaskResult::RejectedCondition(
+                            cache.get_or_cache_matching_candidates(version_set).await?,
+                        ))
+                    });
+                }
                 return;
             }
             (Some(true), None) => Some(Decision::new(gate, true, clause_id)),
             (None, Some(false)) => Some(Decision::new(parent, false, clause_id)),
-            _ => None,
+            (Some(false), Some(true) | Some(false) | None)
+            | (Some(true), Some(true))
+            | (None, Some(true) | None) => None,
         };
         if let Some(decision) = forced {
             self.state
@@ -862,6 +966,22 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
     /// future is queued for processing. When the future returns its result is
     /// processed by the [`Self::on_dependencies_available`] function.
     fn queue_solvable(&mut self, solvable_id: SolvableIdOrRoot<D::SolvableId>) {
+        // Dependencies may have been prefetched before selection. Condition
+        // implications must still be emitted when this candidate is selected.
+        if let Some(candidate) = solvable_id.solvable()
+            && self
+                .state
+                .pending_condition_implications
+                .contains(candidate)
+            && let Some(variable) = self.state.variable_map.lookup_solvable(candidate)
+            && self.state.decision_tracker.assigned_value(variable) == Some(true)
+        {
+            let gates = self.state.pending_condition_implications.take(candidate);
+            for gate in gates {
+                self.add_gate_implication(gate, variable);
+            }
+        }
+
         // Early out if the solvable has already been processed
         if !self.state.clauses_added_for_solvable.insert(solvable_id) {
             return;
@@ -945,11 +1065,8 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         });
     }
 
-    /// Enqueues fetching the condition data (matching + complement candidates
-    /// per disjunct conjunct VS) for a conditional requirement. The fetch
-    /// targets only the *condition*'s packages; the requirement's candidates
-    /// are not fetched at this point, which is the entire purpose of the lazy
-    /// path.
+    /// Fetches the candidates that can trigger a conditional requirement.
+    /// The requirement's own candidates remain deferred until its condition holds.
     fn queue_condition_data(
         &mut self,
         solvable_id: SolvableIdOrRoot<D::SolvableId>,
@@ -958,26 +1075,33 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
     ) {
         let cache = self.cache;
         self.queue_future(async move {
-            let dnf = conditions::convert_conditions_to_dnf(condition, cache.provider());
-            let disjuncts = futures::future::try_join_all(dnf.into_iter().map(|cnf| {
-                futures::future::try_join_all(cnf.into_iter().map(|version_set| async move {
-                    let (matching, non_matching) = futures::try_join!(
-                        cache.get_or_cache_matching_candidates(version_set),
-                        cache.get_or_cache_non_matching_candidates(version_set),
-                    )?;
-                    let complement = if non_matching.is_empty() {
-                        DisjunctionComplement::Empty(version_set)
-                    } else {
-                        DisjunctionComplement::Solvables(version_set, non_matching)
-                    };
-                    Ok::<_, Box<dyn Any>>(ConjunctData {
-                        matching,
-                        complement,
-                    })
-                }))
-                .map_ok(|conjuncts| DisjunctData { conjuncts })
-            }))
-            .await?;
+            let disjuncts = match cache.provider().resolve_condition(condition) {
+                // A single version set needs neither DNF expansion nor queues
+                // of concurrent futures to fetch its matching candidates.
+                Condition::Requirement(version_set) => vec![DisjunctData {
+                    conjuncts: vec![ConjunctData {
+                        version_set,
+                        matching: cache.get_or_cache_matching_candidates(version_set).await?,
+                    }],
+                }],
+                Condition::Binary(..) => {
+                    let dnf = conditions::convert_conditions_to_dnf(condition, cache.provider());
+                    futures::future::try_join_all(dnf.into_iter().map(|cnf| {
+                        futures::future::try_join_all(cnf.into_iter().map(
+                            |version_set| async move {
+                                let matching =
+                                    cache.get_or_cache_matching_candidates(version_set).await?;
+                                Ok::<_, Box<dyn Any>>(ConjunctData {
+                                    version_set,
+                                    matching,
+                                })
+                            },
+                        ))
+                        .map_ok(|conjuncts| DisjunctData { conjuncts })
+                    }))
+                    .await?
+                }
+            };
 
             Ok(TaskResult::ConditionData(ConditionDataAvailable {
                 solvable_id,
@@ -1011,7 +1135,7 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
 
         // Partition disjuncts into "firing now" (encode eagerly) and "deferred"
         // (push onto the deferred map).
-        let mut fired: Vec<Vec<DisjunctionComplement<'cache, D::SolvableId>>> = Vec::new();
+        let mut fired = Vec::new();
         let mut deferred_entries: Vec<DeferredRequirement<D::SolvableId>> = Vec::new();
         for disjunct in disjuncts {
             let holds = disjunct.conjuncts.iter().all(|conjunct| {
@@ -1022,28 +1146,14 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             });
 
             if holds {
-                fired.push(
-                    disjunct
-                        .conjuncts
-                        .into_iter()
-                        .map(|c| c.complement)
-                        .collect(),
-                );
+                fired.push(disjunct.conjuncts);
             } else {
                 let deferred_disjunct = disjunct
                     .conjuncts
                     .iter()
-                    .map(|conjunct| match conjunct.complement {
-                        DisjunctionComplement::Solvables(version_set, _) => {
-                            DeferredConjunct::Solvables {
-                                version_set,
-                                matching: conjunct.matching.to_vec(),
-                            }
-                        }
-                        DisjunctionComplement::Empty(version_set) => DeferredConjunct::Empty {
-                            version_set,
-                            all_candidates: conjunct.matching.to_vec(),
-                        },
+                    .map(|conjunct| DeferredConjunct {
+                        version_set: conjunct.version_set,
+                        matching: conjunct.matching.to_vec(),
                     })
                     .collect();
                 deferred_entries.push(DeferredRequirement {
@@ -1092,21 +1202,17 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         }
 
         self.queue_future(async move {
-            // Re-fetch the complement candidates for each conjunct of the
+            // Re-fetch the matching candidates for each conjunct of the
             // disjunct. These are cache hits because they were fetched when
             // the requirement was first deferred.
             let condition_data =
                 futures::future::try_join_all(disjunct.into_iter().map(|conjunct| async move {
-                    let version_set = conjunct.version_set();
-                    let non_matching = cache
-                        .get_or_cache_non_matching_candidates(version_set)
-                        .await?;
-                    let complement = if non_matching.is_empty() {
-                        DisjunctionComplement::Empty(version_set)
-                    } else {
-                        DisjunctionComplement::Solvables(version_set, non_matching)
-                    };
-                    Ok::<_, Box<dyn Any>>(complement)
+                    let version_set = conjunct.version_set;
+                    let matching = cache.get_or_cache_matching_candidates(version_set).await?;
+                    Ok::<_, Box<dyn Any>>(ConjunctData {
+                        version_set,
+                        matching,
+                    })
                 }))
                 .await?;
 
@@ -1184,7 +1290,7 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
                 .at_most_one_trackers
                 .remove(&name_id)
                 .unwrap_or_default();
-            let variable_is_new = other_solvables.add(
+            other_solvables.add(
                 candidate_var,
                 |a, b, positive| {
                     let literal_b = if positive { b.positive() } else { b.negative() };
@@ -1243,79 +1349,6 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             self.state
                 .at_most_one_trackers
                 .insert(name_id, other_solvables);
-
-            if variable_is_new
-                && let Some(at_least_one_variable) = self.state.at_least_one_tracker.get(name_id)
-            {
-                self.add_at_least_one_clause(at_least_one_variable, candidate_var);
-            }
-        }
-    }
-
-    /// Adds clauses to track if at least one solvable for a particular package
-    /// is selected. An auxiliary variable is introduced and for each solvable a
-    /// clause is added that forces the auxiliary variable to turn true if any
-    /// solvable is selected.
-    ///
-    /// This function only looks at solvables that are added to the at most once
-    /// tracker. The encoder has an optimization that it only creates clauses
-    /// for packages that are references from a requires clause. Any other
-    /// solvable will never be selected anyway so we can completely ignore it.
-    ///
-    /// No clause is added to force the auxiliary variable to turn false. This
-    /// is on purpose because we dont not need this state to compute a proper
-    /// solution.
-    ///
-    /// See [`super::conditions`] for more information about conditions.
-    fn add_pending_at_least_one_clauses(&mut self) {
-        for (name_id, at_least_one_variable) in std::mem::take(&mut self.new_at_least_one_packages)
-        {
-            // Find the at-most-one tracker for the package. We want to reuse the same
-            // variables.
-            // Collect variable IDs to avoid borrowing at_most_one_trackers
-            // across the mutable add_clause call.
-            let variables: Vec<_> = self
-                .state
-                .at_most_one_trackers
-                .get(&name_id)
-                .map(|tracker| tracker.variables.iter().copied().collect())
-                .unwrap_or_default();
-
-            // Add clauses for the existing variables.
-            for helper_var in variables {
-                self.add_at_least_one_clause(at_least_one_variable, helper_var);
-            }
-
-            // Record that we have a variable for this package.
-            self.state
-                .at_least_one_tracker
-                .set(name_id, Some(at_least_one_variable));
-        }
-    }
-
-    /// Adds the clause `(at_least_one ∨ ¬variable)`, which turns the
-    /// at-least-one variable of a package true when `variable` is. Because
-    /// watches never see an assignment made before the clause existed, an
-    /// already true `variable` is propagated here.
-    fn add_at_least_one_clause(&mut self, at_least_one_variable: VariableId, variable: VariableId) {
-        let (watched_literals, kind) = WatchedLiterals::any_of(at_least_one_variable, variable);
-        let clause_id = self.state.add_clause(watched_literals, kind);
-
-        if self.state.decision_tracker.assigned_value(variable) != Some(true) {
-            return;
-        }
-        self.state.late_clauses.push(clause_id);
-        if self
-            .state
-            .decision_tracker
-            .try_add_decision(
-                Decision::new(at_least_one_variable, true, clause_id),
-                self.level,
-            )
-            .is_err()
-        {
-            // The at-least-one variable was already derived false.
-            self.conflicting_clauses.push(clause_id);
         }
     }
 }

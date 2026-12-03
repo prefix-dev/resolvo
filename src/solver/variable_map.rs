@@ -36,9 +36,9 @@ pub(crate) enum VariableOrigin<N, S> {
     /// A variable that helps encode an at most one constraint.
     ForbidMultiple(N),
 
-    /// A variable that indicates that any solvable of a particular package is
-    /// part of the solution.
-    AtLeastOne(N),
+    /// A helper implied by any installed candidate matching a condition's
+    /// version set. Used negatively in conditional requires clauses.
+    Condition(VersionSetId),
 
     /// A variable that indicates that a candidate excluded by a constraint's
     /// version set is installed.
@@ -77,7 +77,7 @@ impl<N: SolverId, S: SolverId> VariableMap<N, S> {
         VariableId::from_index(id)
     }
 
-    /// Allocate a variable for a new variable or reuse an existing one.
+    /// Allocate a variable for a candidate or reuse an existing one.
     pub fn intern_solvable(&mut self, solvable_id: S) -> VariableId {
         if let Some(variable_id) = self.solvable_to_variable.get(solvable_id) {
             return variable_id;
@@ -99,7 +99,7 @@ impl<N: SolverId, S: SolverId> VariableMap<N, S> {
         self.solvable_to_variable.get(solvable_id)
     }
 
-    #[cfg(feature = "diagnostics")]
+    /// Number of allocated variables, including the root and helpers.
     pub fn count(&self) -> usize {
         self.origins.len()
     }
@@ -125,10 +125,9 @@ impl<N: SolverId, S: SolverId> VariableMap<N, S> {
         self.alloc(VariableOrigin::ForbidMultiple(name))
     }
 
-    /// Allocate a variable helps encode whether at least one solvable for a
-    /// particular package is selected.
-    pub fn alloc_at_least_one_variable(&mut self, name: N) -> VariableId {
-        self.alloc(VariableOrigin::AtLeastOne(name))
+    /// Allocate a helper implied by matching candidates of a condition.
+    pub fn alloc_condition_variable(&mut self, version_set: VersionSetId) -> VariableId {
+        self.alloc(VariableOrigin::Condition(version_set))
     }
 
     /// Allocate a variable that indicates that a candidate that is excluded by
@@ -199,8 +198,14 @@ impl<I: Interner> Display for VariableDisplay<'_, I> {
             VariableOrigin::ForbidMultiple(name) => {
                 write!(f, "forbid-multiple({})", self.interner.display_name(name))
             }
-            VariableOrigin::AtLeastOne(name) => {
-                write!(f, "any-of({})", self.interner.display_name(name))
+            VariableOrigin::Condition(version_set) => {
+                write!(
+                    f,
+                    "condition({} {})",
+                    self.interner
+                        .display_name(self.interner.version_set_name(version_set)),
+                    self.interner.display_version_set(version_set)
+                )
             }
             VariableOrigin::ConstrainsViolation(version_set) => {
                 write!(

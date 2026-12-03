@@ -1535,14 +1535,14 @@ fn test_conditional_conflict_and_or() {
     │  └─ b 2
     ├─ c * can be installed with any of the following options:
     │  └─ c 1
-    ├─ d * can be installed with any of the following options:
-    │  └─ d 1
+    ├─ e * can be installed with any of the following options:
+    │  └─ e 1
     └─ a * cannot be installed because there are no viable options:
        └─ a 1 would require
           └─ b >=1, <2; if ((d * or e *) and c *), which cannot be installed because there are no viable options:
              └─ b 1, which conflicts with b 2 reported above.
     The conflict comes from these requested packages:
-    └─ a * conflicts with b >=2, <3, c * and d *
+    └─ a * conflicts with b >=2, <3, c * and e *
     ");
     assert_snapshot!(solve_unsat(BundleBoxProvider::from_packages(&packages), &["a", "b 2", "c", "e"]), @"
     The following packages are incompatible because they require conflicting versions of b
@@ -1641,6 +1641,222 @@ fn test_conditional_requirements_version_set() {
     bar=2
     foo=1
     "###);
+}
+
+/// A condition that fired on a rejected branch must not require either its
+/// dependency or a non-matching version on the surviving branch.
+#[test]
+fn test_condition_not_enforced_after_backtracking() {
+    for exclude_non_matching in [false, true] {
+        for matching_versions in [1, 2] {
+            let mut provider = BundleBoxProvider::from_packages(&[
+                ("a", 1, vec!["b; if c 2..4"]),
+                ("x", 2, vec!["c 2"]),
+                ("x", 1, vec![]),
+                ("c", 1, vec![]),
+                ("c", 2, vec![]),
+            ]);
+            if matching_versions == 2 {
+                provider.add_package("c", 3.into(), &[], &[]);
+            }
+            if exclude_non_matching {
+                provider.exclude("c", 1, "it is retracted");
+            }
+            let requirements = provider.requirements(&["a", "x"]);
+            insta::allow_duplicates! {
+                assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @r"
+                a=1
+                x=1
+                ");
+            }
+        }
+    }
+}
+
+/// Backtracking away from a condition's trigger must disable the requirement,
+/// even if every non-matching version of the trigger is locked out.
+#[test]
+fn test_conditional_requirement_disabled_after_backtracking() {
+    let provider = || {
+        let mut provider = BundleBoxProvider::from_packages(&[
+            ("app", 1, vec![]),
+            ("app", 2, vec!["dep 2"]),
+            ("dep", 1, vec![]),
+            ("dep", 2, vec![]),
+            ("guard", 1, vec!["dep 1; if dep 2"]),
+        ]);
+        provider.set_locked("dep", 2);
+        provider
+    };
+    assert_snapshot!(solve_snapshot(provider(), &["dep 1; if dep 2", "app"]), @"app=1");
+    assert_snapshot!(solve_snapshot(provider(), &["guard", "app"]), @r"
+    app=1
+    guard=1
+    ");
+    assert_snapshot!(solve_unsat(provider(), &["dep 1; if dep 2", "app 2"]));
+}
+
+/// A non-matching version installed alongside a matching version cannot
+/// disable a condition, including when all versions match.
+#[test]
+fn test_condition_on_multi_version_package_is_enforced() {
+    let [partial, all] = ["b; if c 2", "b; if c"].map(|dependency| {
+        let mut provider = BundleBoxProvider::from_packages(&[
+            ("a", 1, vec![dependency]),
+            ("c", 1, vec![]),
+            ("c", 2, vec![]),
+        ]);
+        provider.set_allow_multiple("c");
+        let requirements = provider.requirements(&["a", "c 1", "c 2"]);
+        solve_for_snapshot(provider, &requirements, &[])
+    });
+    assert_snapshot!(partial, @r"
+    a * cannot be installed because there are no viable options:
+    └─ a 1 would require
+       └─ b *; if c >=2, <3, for which no candidates were found.
+    The following packages are incompatible
+    └─ c >=2, <3 can be installed with any of the following options:
+       └─ c 2
+    The conflict comes from these requested packages:
+    └─ a * conflicts with c >=2, <3
+    ");
+    assert_snapshot!(all, @r"
+    a * cannot be installed because there are no viable options:
+    └─ a 1 would require
+       └─ b *; if c *, for which no candidates were found.
+    The following packages are incompatible
+    └─ c >=1, <2 can be installed with any of the following options:
+       └─ c 1
+    The conflict comes from these requested packages:
+    └─ a * conflicts with c >=1, <2
+    ");
+}
+
+/// Backtracking must re-derive a condition helper created after the matching
+/// candidate was installed, even if that candidate survives the backtrack.
+#[test]
+fn test_condition_is_rederived_after_backtracking() {
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("e", 1, vec!["c 3..5"]),
+        ("e", 2, vec![]),
+        ("p", 1, vec![]),
+        ("p", 2, vec![]),
+        ("c", 3, vec![]),
+        ("c", 2, vec![]),
+    ]);
+    let requirements = provider.requirements(&["c 2; if e", "p", "e 1"]);
+    assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]));
+}
+
+/// Both branches eventually install a matching version. Selecting the second
+/// version must activate its conditions even if its dependencies were prefetched.
+#[test]
+fn test_condition_links_late_candidates() {
+    for hint_dependencies_available in [false, true] {
+        let mut provider = BundleBoxProvider::from_packages(&[
+            ("a", 1, vec!["missing; if c 1..3", "b; if c 1..4"]),
+            ("b", 1, vec![]),
+            ("x", 2, vec!["c 1"]),
+            ("x", 1, vec!["c 2"]),
+            ("c", 1, vec![]),
+            ("c", 2, vec![]),
+            ("c", 3, vec![]),
+        ]);
+        provider.hint_dependencies_available = hint_dependencies_available;
+        let requirements = provider.requirements(&["a", "x"]);
+        insta::allow_duplicates! {
+            assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]));
+        }
+    }
+}
+
+/// Soft candidates can become reachable after the hard solve has already
+/// activated and then backtracked over conditions. Each candidate must still
+/// activate every matching condition, and no non-matching conditions.
+#[test]
+fn test_condition_links_late_soft_candidates() {
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("a", 1, vec!["missing; if c 1..3", "b; if c 1..4"]),
+        ("b", 1, vec![]),
+        ("x", 2, vec!["c 1"]),
+        ("x", 1, vec![]),
+        ("c", 1, vec![]),
+        ("c", 2, vec![]),
+        ("c", 3, vec![]),
+    ]);
+    let requirements = provider.requirements(&["a", "x"]);
+    let extra_solvables = [provider.solvable_id("c", 2), provider.solvable_id("c", 3)];
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new()
+        .requirements(requirements)
+        .soft_requirements(extra_solvables);
+    let solved = solver
+        .solve(problem)
+        .expect("the hard requirements are satisfiable");
+    assert_snapshot!(transaction_to_string(solver.provider(), &solved), @r"
+    a=1
+    b=1
+    c=3
+    x=1
+    ");
+}
+
+/// An explicitly requested soft solvable need not appear in the candidates
+/// fetched by name. It must not activate a condition merely by sharing that name.
+#[test]
+fn test_condition_ignores_unlisted_soft_candidate() {
+    for soft_candidate_first in [false, true] {
+        let mut provider = BundleBoxProvider::from_packages(&[
+            ("a", 1, vec!["missing; if c 1..3"]),
+            ("x", 2, vec!["c 1"]),
+            ("x", 1, vec![]),
+            ("c", 1, vec![]),
+            ("c", 2, vec![]),
+        ]);
+        let (requirements, extra_solvables) = if soft_candidate_first {
+            (
+                provider.requirements(&["a"]),
+                vec![
+                    provider.solvable_id("c", 3),
+                    provider.solvable_id("x", 2),
+                    provider.solvable_id("x", 1),
+                    provider.solvable_id("c", 2),
+                ],
+            )
+        } else {
+            (
+                provider.requirements(&["a", "x"]),
+                vec![provider.solvable_id("c", 2), provider.solvable_id("c", 3)],
+            )
+        };
+        let mut solver = Solver::new(provider);
+        let problem = Problem::new()
+            .requirements(requirements)
+            .soft_requirements(extra_solvables);
+        let solved = solver
+            .solve(problem)
+            .expect("the hard requirements are satisfiable");
+        insta::allow_duplicates! {
+            assert_snapshot!(transaction_to_string(solver.provider(), &solved), @r"
+            a=1
+            c=3
+            x=1
+            ");
+        }
+    }
+}
+
+/// A singleton condition on the requiring candidate is unconditional once
+/// that candidate is installed, including when no dependency candidate exists.
+#[test]
+fn test_condition_on_requiring_candidate() {
+    let mut provider = BundleBoxProvider::from_packages(&[("a", 1, vec!["b; if a"])]);
+    let requirements = provider.requirements(&["a"]);
+    assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @r"
+    a * cannot be installed because there are no viable options:
+    └─ a 1 would require
+       └─ b *, for which no candidates were found.
+    ");
 }
 
 #[test]
@@ -2009,11 +2225,8 @@ fn test_lazy_conditional_unconditional_unaffected() {
     );
 }
 
-/// Empty-complement condition: `if bar` is `bar *`, whose complement is
-/// always empty (every candidate of `bar` matches `*`). The encoder relies
-/// on the at-least-one tracker for `bar` to gate the requires clause. The
-/// deferred path must agree with that semantics: the condition holds iff
-/// any candidate of `bar` is selected.
+/// A condition matching every candidate holds whenever any version of its
+/// package is installed, but must not install the package itself.
 #[test]
 #[traced_test]
 fn test_lazy_conditional_empty_complement_fires() {
@@ -2253,32 +2466,8 @@ fn test_lazy_conditional_determinism_async() {
     }
 }
 
-/// Pin the observable semantic divergence between the lazy-conditional path
-/// and the prior eager SAT encoding.
-///
-/// Setup: `cond` has versions `1` and `2`. The condition VS `cond 2..3` matches
-/// only `cond=2`; its complement is `{cond=1}`. We externally exclude `cond=1`
-/// so the *complement* is fully decided-false, while *nothing* positively
-/// selects `cond=2`. The conditional requirement is `a` requires `b` if
-/// `cond>=2`.
-///
-/// Behaviour comparison:
-/// - **Eager (legacy) path**: emits the SAT clause `¬a v ¬C!1 v b1` (where
-///   `C!1` is the complement candidate `cond=1`). With `cond=1` excluded
-///   (decided false), `¬C!1` is satisfied, so the clause forces `b1`. `b`
-///   would appear in the resolution.
-/// - **Lazy path (current implementation)**: `condition_disjunct_holds`
-///   checks whether any **matching** candidate of the condition VS is
-///   positively decided. `cond=2` is never positively decided here, so the
-///   disjunct never holds and the deferred requirement never gets encoded.
-///   `b` is therefore absent from the resolution.
-///
-/// The lazy semantics align with what a human would expect from "if `cond>=2`
-/// is selected": exclusion of `cond=1` is not the same as selection of
-/// `cond=2`.
-///
-/// This test pins the lazy behaviour so any future regression that re-derives
-/// the eager semantics fails loudly.
+/// Excluding a non-matching candidate does not select a matching candidate:
+/// the condition stays inactive and its requirement remains deferred.
 #[test]
 #[traced_test]
 fn test_lazy_conditional_externally_excluded_complement_does_not_fire() {
@@ -2298,11 +2487,7 @@ fn test_lazy_conditional_externally_excluded_complement_does_not_fire() {
     let solved = solver.solve(problem).unwrap();
     let result = transaction_to_string(solver.provider(), &solved);
 
-    // `b` must NOT appear in the resolution: the lazy path correctly sees
-    // that `cond=2` (the *matching* candidate of `cond 2..3`) is never
-    // positively decided, so the deferred requirement never fires. The
-    // legacy eager path would have included `b` here -- see the doc-comment
-    // above for the contrast.
+    // No matching candidate is installed, so `b` is not required.
     assert_snapshot!(result, @"a=1");
 
     // The deferred entry must still be sitting in the map (its disjunct
@@ -3001,6 +3186,42 @@ fn shared_requires_gate_survives_backtrack() {
 
 mod allow_multiple_versions {
     use super::*;
+
+    /// Installing a multiversion package activates conditions on its matching
+    /// versions, even though it has no at-most-one tracker.
+    #[test]
+    fn test_conditional_requirement() {
+        let provider = || {
+            let mut provider = BundleBoxProvider::from_packages(&[
+                ("kernel", 1, vec![]),
+                ("kernel", 2, vec![]),
+                ("driver", 1, vec![]),
+            ]);
+            provider.set_allow_multiple("kernel");
+            provider
+        };
+        for condition in ["kernel", "kernel 1"] {
+            insta::allow_duplicates! {
+                assert_snapshot!(solve_snapshot(provider(), &["kernel 1", "kernel 2", &format!("driver; if {condition}")]), @r"
+                driver=1
+                kernel=1
+                kernel=2
+                ");
+            }
+        }
+        assert_snapshot!(
+            "multiversion_all_matching_unsat",
+            solve_unsat(provider(), &["kernel 1", "kernel 2", "driver 2; if kernel"])
+        );
+        assert_snapshot!(
+            "multiversion_partial_matching_unsat",
+            solve_unsat(
+                provider(),
+                &["kernel 1", "kernel 2", "driver 2; if kernel 1"]
+            )
+        );
+        assert_snapshot!(solve_snapshot(provider(), &["kernel 2", "driver 2; if kernel 1"]), @"kernel=2");
+    }
 
     /// Non-overlapping version requirements are unsolvable without `allow_multiple`.
     #[test]

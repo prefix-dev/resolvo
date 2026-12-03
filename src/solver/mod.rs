@@ -3,7 +3,10 @@ use std::{any::Any, fmt::Display, ops::ControlFlow};
 use ahash::{HashMap, HashSet};
 pub use cache::SolverCache;
 use clause::{Clause, Literal, WatchedLiterals};
-use conditions::{DeferredRequirement, Disjunction, DisjunctionId, condition_disjunct_holds};
+use conditions::{
+    DeferredRequirement, Disjunction, DisjunctionId, PendingConditionImplications,
+    condition_disjunct_holds,
+};
 use decision::Decision;
 use decision_tracker::DecisionTracker;
 use encoding::{Encoder, FutureQueueMode};
@@ -230,9 +233,24 @@ pub(crate) struct SolverState<D: DependencyProvider> {
     pub(crate) allow_multiple_names: <D::NameId as SolverId>::Set,
     at_most_one_trackers: HashMap<D::NameId, AtMostOnceTracker<VariableId>>,
 
-    /// Keeps track of auxiliary variables that are used to encode at-least-one
-    /// solvable for a package.
-    at_least_one_tracker: <D::NameId as SolverId>::Map<Option<VariableId>>,
+    /// Shared helpers implied by the matching candidates of a condition's
+    /// version set. Singleton conditions use the candidate variable directly.
+    condition_variables: HashMap<VersionSetId, VariableId>,
+
+    /// Conditions matching every enumerated version share a package-presence
+    /// helper, without allocating variables for unreachable versions.
+    presence_variables: HashMap<D::NameId, VariableId>,
+
+    /// Explicit soft requests can introduce solvables outside the provider's
+    /// candidate lists. Presence helpers must check their membership separately.
+    soft_candidates: <D::SolvableId as SolverId>::Set,
+
+    /// Allocation watermark for linking candidates to package-presence helpers.
+    presence_linked_variables: usize,
+
+    /// Implications waiting for their candidate to be selected. As with lazy
+    /// dependencies, they must be encoded before accepting a solution.
+    pending_condition_implications: PendingConditionImplications<D::SolvableId>,
 
     /// The auxiliary variable of the shared constrains encoding per version
     /// set. The [`Clause::ConstrainsExcluded`] clauses are emitted exactly
@@ -311,7 +329,11 @@ impl<D: DependencyProvider> Default for SolverState<D> {
             clauses_added_for_solvable: Default::default(),
             allow_multiple_names: Default::default(),
             at_most_one_trackers: Default::default(),
-            at_least_one_tracker: Default::default(),
+            condition_variables: Default::default(),
+            presence_variables: Default::default(),
+            soft_candidates: Default::default(),
+            presence_linked_variables: 0,
+            pending_condition_implications: Default::default(),
             constrains_aux_vars: Default::default(),
             requires_aux_vars: Default::default(),
             late_clauses: Default::default(),
@@ -548,6 +570,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
         );
 
         for additional in problem.soft_requirements {
+            self.state.soft_candidates.insert(additional);
             let additional_var = self.state.variable_map.intern_solvable(additional);
 
             if self
@@ -777,9 +800,8 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             // We have a partial solution. E.g. there is a solution that satisfies all the
             // clauses that have been added so far.
 
-            // Determine which solvables are part of the solution for which we did not yet
-            // get any dependencies. If we find any such solvable it means we
-            // did not arrive at the full solution yet.
+            // Selected solvables need both their dependencies and their pending
+            // condition implications encoded before the solution is complete.
             new_solvables.clear();
             new_solvables.extend(
                 self.state
@@ -787,7 +809,7 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
                     .stack()
                     // Filter only decisions that led to a positive assignment
                     .filter(|d| d.value)
-                    // Select solvables for which we do not yet have dependencies
+                    // Include prefetched solvables with pending condition implications.
                     .filter(|d| {
                         let Some(solvable_or_root) =
                             d.variable.as_solvable_or_root(&self.state.variable_map)
@@ -798,6 +820,11 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
                             .state
                             .clauses_added_for_solvable
                             .contains(solvable_or_root)
+                            || solvable_or_root.solvable().is_some_and(|candidate| {
+                                self.state
+                                    .pending_condition_implications
+                                    .contains(candidate)
+                            })
                     })
                     .map(|d| (d.variable, d.derived_from)),
             );
