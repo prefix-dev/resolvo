@@ -524,6 +524,20 @@ fn test_unsat_no_candidates_merges_builds_of_the_same_version() {
 }
 
 #[test]
+fn test_unsat_missing_explanations_keep_ranges_and_conditions() {
+    let provider = BundleBoxProvider::from_packages(&[
+        ("a", 1, vec!["missing 1"]),
+        ("b", 1, vec!["missing 1"]),
+        ("c", 1, vec!["missing 2"]),
+        ("d", 1, vec!["missing 1; if trigger 1"]),
+        ("e", 1, vec!["missing 1; if trigger 1..3"]),
+        ("trigger", 1, vec![]),
+    ]);
+    let error = solve_unsat(provider, &["a | b | c | d | e", "trigger"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
 fn test_unsat_missing_top_level_dep_1() {
     let provider = BundleBoxProvider::from_packages(&[("asdf", 1, vec![])]);
     let error = solve_unsat(provider, &["fghj"]);

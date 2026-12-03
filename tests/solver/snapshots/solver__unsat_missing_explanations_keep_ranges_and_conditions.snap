@@ -1,0 +1,14 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+a * | b * | c * | d * | e * cannot be installed because there are no viable options:
+├─ a 1 requires (A) missing >=1, <2, for which no candidates were found.
+├─ b 1 requires missing (no candidates); see (A)
+├─ c 1 requires missing >=2, <3, for which no candidates were found.
+├─ d 1 requires missing >=1, <2; if trigger >=1, <2, for which no candidates were found.
+└─ e 1 requires missing >=1, <2; if trigger >=1, <3, for which no candidates were found.
+The following packages are incompatible
+└─ trigger * → trigger 1
+The conflict comes from these requested packages:
+└─ a * | b * | c * | d * | e * conflicts with trigger *

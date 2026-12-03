@@ -1653,6 +1653,39 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let mut reported = HashSet::new();
         let mut candidate_lines = HashMap::default();
         let mut lines: Vec<ReportLine<I::SolvableId>> = Vec::new();
+        // Different builds often fail on exactly the same missing ranges.
+        // Share their explanation, but not ranges or activating conditions
+        // that merely happen to mention the same package.
+        let mut missing_lines = HashMap::default();
+        let mut missing_line = |mut line: ReportLine<I::SolvableId>,
+                                mut requirements: Vec<ConditionalRequirement>,
+                                at: usize| {
+            requirements.sort_unstable();
+            requirements.dedup();
+            if let Some(&previous) = missing_lines.get(&requirements) {
+                if requirements
+                    .iter()
+                    .all(|requirement| requirement.condition.is_none())
+                {
+                    let names = requirements
+                        .iter()
+                        .flat_map(|requirement| requirement.requirement.version_sets(self.interner))
+                        .map(|version_set| {
+                            self.interner
+                                .display_name(self.interner.version_set_name(version_set))
+                                .to_string()
+                        })
+                        .sorted()
+                        .dedup()
+                        .join(" or ");
+                    line.text = format!("{names} (no candidates)");
+                }
+                line.ending = ReportEnding::References(vec![previous]);
+            } else {
+                missing_lines.insert(requirements, at);
+            }
+            line
+        };
 
         // Note: we are only interested in requires edges here
         let indenter = Indenter::new(top_level_indent);
@@ -1774,7 +1807,11 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         lines.push(report);
                     } else if missing {
                         let text = self.fmt_missing(top_level, &[requirement]);
-                        lines.push(ReportLine::requirement(indent, child_path, line, text));
+                        lines.push(missing_line(
+                            ReportLine::requirement(indent, child_path, line, text),
+                            vec![requirement],
+                            lines.len(),
+                        ));
                     } else if installable {
                         let description = if edges.iter().any(|&edge| {
                             let (_, target) = graph
@@ -1873,10 +1910,10 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     }
                 }
                 DisplayOp::MissingRequirements(requirements, path) => {
-                    lines.push(ReportLine::text(
-                        indent,
-                        path,
-                        self.fmt_missing(top_level, &requirements),
+                    lines.push(missing_line(
+                        ReportLine::text(indent, path, self.fmt_missing(top_level, &requirements)),
+                        requirements,
+                        lines.len(),
                     ));
                 }
                 DisplayOp::Constraint(candidate, version_set_id, line, path) => {

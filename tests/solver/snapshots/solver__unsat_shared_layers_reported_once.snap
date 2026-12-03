@@ -5,7 +5,7 @@ expression: error
 x0 * | y0 * cannot be installed because there are no viable options:
 ├─ x0 1 requires x1 * | y1 *, which cannot be installed because there are no viable options:
 │  ├─ (A) x1 1 requires x2 * | y2 *, which cannot be installed because there are no viable options:
-│  │  ├─ (B) x2 1 requires missing *, for which no candidates were found.
-│  │  └─ (C) y2 1 requires missing *, for which no candidates were found.
-│  └─ (D) y1 1 requires x2 * | y2 *, which cannot be installed; see (B) and (C)
-└─ y0 1 requires x1 * | y1 *, which cannot be installed; see (A) and (D)
+│  │  ├─ (B) x2 1 requires (C) missing *, for which no candidates were found.
+│  │  └─ (D) y2 1 requires missing (no candidates); see (C)
+│  └─ (E) y1 1 requires x2 * | y2 *, which cannot be installed; see (B) and (D)
+└─ y0 1 requires x1 * | y1 *, which cannot be installed; see (A) and (E)
