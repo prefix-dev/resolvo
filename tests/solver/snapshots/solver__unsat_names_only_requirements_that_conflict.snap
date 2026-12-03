@@ -3,7 +3,7 @@ source: tests/solver/main.rs
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of python
-├─ numpy * can be installed with any of the following options:
+├─ numpy * has the following options:
 │  ├─ numpy 200
 │  ├─ numpy 126 would require
 │  │  └─ python >=311, <312, which cannot be installed because there are no viable options:

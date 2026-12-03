@@ -3,12 +3,12 @@ source: tests/solver/main.rs
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of libgfortran and libhwloc
-├─ hdf5 * can be installed with any of the following options:
+├─ hdf5 * has the following options:
 │  ├─ hdf5 1 would require
 │  │  └─ libgfortran >=5, <6, which can be installed with any of the following options:
 │  │     └─ libgfortran 5
 │  └─ hdf5 2 would require
-│     ├─ mpich *, which can be installed with any of the following options:
+│     ├─ mpich *, which has the following options:
 │     │  ├─ mpich 3 would require
 │     │  │  └─ libgfortran >=5, <6, which can be installed (as reported above)
 │     │  └─ mpich 4 would require

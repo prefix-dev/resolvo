@@ -1,7 +1,0 @@
----
-source: tests/solver/main.rs
-expression: error
----
-asdf * cannot be installed because there are no viable options:
-└─ asdf 1 would require
-   └─ c >=2, <3, for which no candidates were found that are compatible with the requested c >=1, <2.
