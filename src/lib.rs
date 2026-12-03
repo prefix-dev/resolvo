@@ -67,7 +67,12 @@ pub trait Interner {
     ///
     /// When formatting the solvables, both the name of the package and any
     /// other identifying properties should be displayed.
-    fn display_merged_solvables(&self, solvables: &[Self::SolvableId]) -> impl Display + '_ {
+    ///
+    /// The returned object may borrow from both the interner and `solvables`.
+    fn display_merged_solvables<'a>(
+        &'a self,
+        solvables: &'a [Self::SolvableId],
+    ) -> impl Display + 'a {
         if solvables.is_empty() {
             return String::new();
         }
@@ -87,10 +92,10 @@ pub trait Interner {
     /// apart solvables that it displays the same, such as two builds of one
     /// version. Conflict reports use it only for lines that would otherwise
     /// look the same as another line, or as the line they conflict with.
-    fn display_merged_solvables_detailed(
-        &self,
-        solvables: &[Self::SolvableId],
-    ) -> impl Display + '_ {
+    fn display_merged_solvables_detailed<'a>(
+        &'a self,
+        solvables: &'a [Self::SolvableId],
+    ) -> impl Display + 'a {
         self.display_merged_solvables(solvables)
     }
 
