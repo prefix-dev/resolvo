@@ -20,34 +20,23 @@
 //!
 //!   `¬A1 v ¬C1 ^ ¬C2 ^ ¬C3 v B1 .. v B2`
 //!
-//! This is not in CNF form (required for SAT clauses) so we cannot use this
-//! directly. To work around that problem we instead represent the condition
-//! `¬(C)` as the complement of the version set C. E.g. if C would represent
-//! `package >=1` then the complement would represent the candidates that match
-//! `package <1`, or the candidates that do NOT match C. So if we represent the
-//! complement of C as C! the final form of clause becomes:
+//! This is not in CNF form (required for SAT clauses). For a single matching
+//! candidate we can use `¬C1` directly. Otherwise we share a helper `H` per
+//! version set and add `¬Cn v H` for each matching candidate. The requirement
+//! becomes `¬A1 v ¬H v B1 .. v B2`.
 //!
-//!   `¬A1 v C!1 .. v C!99 v B1 .. v B2`
+//! Only the implication from matching candidates to `H` is needed: conditions
+//! use `H` negatively and the solver never decides helper variables. Thus `H`
+//! is only propagated true by an installed matching candidate. A reverse
+//! clause `¬H v C1 .. v Cn` would add work without restricting the solutions
+//! projected onto solvables. This is the one-sided Plaisted-Greenbaum encoding.
+//! In particular, no condition literal can install a non-matching candidate,
+//! and matching and non-matching versions may coexist for multi-version packages.
 //!
-//! This introduces another edge case though. What if the complement is empty?
-//! The final format would be void of `C!n` variables so it would become `¬A1 v
-//! B1 .. v B2`, e.g. A unconditionally requires B. To fix that issue we
-//! introduce an auxiliary variable that encodes if at-least-one of the package
-//! C is selected (notated as `C_selected`). For each candidate of C we add the
-//! clause
-//!
-//!   `¬Cn v C_selected`
-//!
-//! This forces `C_selected` to become true if any `Cn` is set to true. We then
-//! modify the requirement clause to be
-//!
-//!   `¬A1 v ¬C_selected v B1 .. v B2`
-//!
-//! Note that we do not encode any clauses to force `C_selected` to be false.
-//! We argue that this state is not required to function properly. If
-//! `C_selected` would be set to false it would mean that all candidates of
-//! package C are unselectable. This would disable the requirement, e.g. B
-//! shouldnt be selected for A1. But it doesnt prevent A1 from being selected.
+//! Helpers assigned during lazy encoding can be unassigned by a backtrack
+//! that keeps their matching candidate installed. The solver re-derives those
+//! implications before accepting a solution; see
+//! [`crate::solver::SolverState::propagate_late_clause`].
 //!
 //! Conditions are expressed as boolean expression trees. Internally  they are
 //! converted to Disjunctive Normal Form (DNF). A boolean expression is
@@ -69,14 +58,97 @@
 //! hold; if so, the corresponding entry is drained from the deferred map and
 //! the encoder builds the requires clause exactly as the eager path would
 //! have. See [`DeferredRequirement`] and [`condition_disjunct_holds`].
+//!
+//! Implications from unselected candidates stay in [`PendingConditionImplications`]
+//! instead of allocating variables and clauses just for the condition. As with
+//! lazy dependencies, selecting a candidate causes its implications to be encoded
+//! before accepting a solution, even if its dependencies were already prefetched.
+//! Once emitted, the clauses survive backtracking and enforce the condition on
+//! subsequent selections as well.
+//!
+//! Conditions matching every enumerated version instead share a package-presence
+//! helper. Each encoding batch links newly allocated members of that candidate
+//! set, without registering pending implications for unreachable versions. This
+//! is independent of at-most-one constraints, so multi-version and soft
+//! requirements participate too. Explicit soft solvables outside the enumerated
+//! set do not imply the helper merely by sharing its package name.
+//!
+//! If a selected candidate conflicts with a false condition helper, the encoder
+//! emits the remaining matching candidates' implications in bulk. Backtracking
+//! can then reject those versions together instead of retrying each one.
 
 use std::num::NonZero;
 
 use crate::solver::clause::Literal;
 use crate::{
     Condition, ConditionId, ConditionalRequirement, DenseIndex, Interner, LogicalOperator,
-    VersionSetId, internal::solver_id::SolvableIdOrRoot,
+    VariableId, VersionSetId,
+    internal::solver_id::SolvableIdOrRoot,
+    solver_id::{IdMap, SolverId},
 };
+
+/// One-based index of a pending implication in the packed list storage.
+#[derive(Clone, Copy)]
+struct PendingConditionId(NonZero<u32>);
+
+/// Implications from unselected candidates to condition helpers.
+/// The provider's ID layout indexes compact lists rather than allocating a
+/// SAT variable and a watched clause for every matching version.
+pub(crate) struct PendingConditionImplications<S: SolverId> {
+    /// Head of each candidate's list, consumed when its implications are
+    /// emitted. Backtracking does not undo the emitted clauses.
+    by_candidate: S::Map<Option<(VariableId, Option<PendingConditionId>)>>,
+    /// Overflow nodes: a gate and the previous implication for its candidate.
+    /// A single implication fits in the head; additional ones use two 32-bit
+    /// IDs per node without a heap allocation for each candidate's list.
+    entries: Vec<(VariableId, Option<PendingConditionId>)>,
+}
+
+impl<S: SolverId> Default for PendingConditionImplications<S> {
+    fn default() -> Self {
+        Self {
+            by_candidate: Default::default(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<S: SolverId> PendingConditionImplications<S> {
+    /// Records an implication to emit once `candidate` is selected.
+    pub fn push(&mut self, candidate: S, gate: VariableId) {
+        let previous = self.by_candidate.get(candidate).map(|entry| {
+            self.entries.push(entry);
+            let index = self
+                .entries
+                .len()
+                .try_into()
+                .expect("too many pending implications");
+            PendingConditionId(NonZero::new(index).expect("entry indices start at one"))
+        });
+        self.by_candidate.set(candidate, Some((gate, previous)));
+    }
+
+    /// Drains a candidate's implications in registration order.
+    pub fn take(&mut self, candidate: S) -> Vec<VariableId> {
+        let Some(entry) = self.by_candidate.get(candidate) else {
+            return Vec::new();
+        };
+        self.by_candidate.set(candidate, None);
+        let mut next = Some(entry);
+        let mut gates = Vec::new();
+        while let Some((gate, previous)) = next {
+            gates.push(gate);
+            next = previous.map(|id| self.entries[id.0.get() as usize - 1]);
+        }
+        gates.reverse();
+        gates
+    }
+
+    /// Whether selecting this candidate needs to emit condition implications.
+    pub fn contains(&self, candidate: S) -> bool {
+        self.by_candidate.get(candidate).is_some()
+    }
+}
 
 /// An identifier that describes a group of version sets that are combined using
 /// AND logical operators.
@@ -139,42 +211,17 @@ pub fn convert_conditions_to_dnf<I: Interner>(
 /// One conjunct of a deferred condition disjunct. Captures the candidates
 /// needed to decide whether the conjunct currently holds.
 #[derive(Debug, Clone)]
-pub(crate) enum DeferredConjunct<S> {
-    /// The version set has a non-empty complement (some candidates of the
-    /// package do not match the version set). The conjunct holds when any of
-    /// the matching candidates of `version_set` is positively decided.
-    Solvables {
-        /// The version set inside the condition that this conjunct represents.
-        version_set: VersionSetId,
-        /// Candidates of the package that match `version_set`.
-        matching: Vec<S>,
-    },
-    /// The version set has an empty complement: every candidate of the package
-    /// matches it. The conjunct then holds whenever any candidate of the
-    /// package is positively decided.
-    Empty {
-        /// The version set inside the condition that this conjunct represents.
-        version_set: VersionSetId,
-        /// All candidates of the package whose version set was empty-complement.
-        all_candidates: Vec<S>,
-    },
+pub(crate) struct DeferredConjunct<S> {
+    /// The version set inside the condition that this conjunct represents.
+    pub version_set: VersionSetId,
+    /// Candidates whose installation makes the conjunct hold.
+    pub matching: Vec<S>,
 }
 
 impl<S> DeferredConjunct<S> {
-    /// The version set inside the condition that this conjunct represents.
-    pub fn version_set(&self) -> VersionSetId {
-        match self {
-            DeferredConjunct::Solvables { version_set, .. }
-            | DeferredConjunct::Empty { version_set, .. } => *version_set,
-        }
-    }
-
     /// Candidates whose positive decision indicates that this conjunct holds.
     pub fn candidates(&self) -> &[S] {
-        match self {
-            DeferredConjunct::Solvables { matching, .. } => matching,
-            DeferredConjunct::Empty { all_candidates, .. } => all_candidates,
-        }
+        &self.matching
     }
 }
 

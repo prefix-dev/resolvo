@@ -344,12 +344,10 @@ impl Conflict {
                     }
                 }
                 Clause::AnyOf(..) => {
-                    // No edge: an at-least-one variable only links a package to
-                    // the conditional requirements that test it, which the
-                    // graph shows as plain `Requires` edges (above), and
-                    // requires-gate implications are represented by the
-                    // `parent -> candidate` edges drawn from the gate's
-                    // `Requires` clause above.
+                    // Helpers do not introduce dependencies of their own.
+                    // Requires-gate implications are represented by the real
+                    // parents of the gate's `Requires` clause above. Condition
+                    // implications only activate a conditional requirement.
                 }
             }
         }

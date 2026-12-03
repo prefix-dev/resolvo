@@ -1,0 +1,14 @@
+---
+source: tests/solver/main.rs
+expression: "solve_unsat(provider(), &[\"dep 1; if dep 2\", \"app 2\"])"
+---
+The following packages are incompatible
+├─ app >=2, <3 can be installed with any of the following options:
+│  └─ app 2 would require
+│     └─ dep >=2, <3, which can be installed with any of the following options:
+│        └─ dep 2
+└─ dep >=1, <2; if dep >=2, <3 cannot be installed because there are no viable options:
+   └─ dep 1
+└─ dep 2 is locked, but another version is required as reported above
+The conflict comes from these requested packages:
+└─ dep >=1, <2; if dep >=2, <3 conflicts with app >=2, <3

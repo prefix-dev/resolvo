@@ -180,7 +180,8 @@ pub trait DependencyProvider: Sized + Interner {
 /// [`DependencyProvider::get_candidates`].
 #[derive(Clone, Debug)]
 pub struct Candidates<S = SolvableId> {
-    /// A list of all solvables for the package.
+    /// Solvables to consider for version-set requirements on this package.
+    /// Explicit soft requirements may refer to solvables outside this list.
     pub candidates: Vec<S>,
 
     /// Optionally the id of the solvable that is favored over other solvables.

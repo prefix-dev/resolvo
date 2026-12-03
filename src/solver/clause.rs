@@ -126,8 +126,8 @@ pub(crate) enum Clause<N> {
     /// reason.
     Excluded(VariableId, StringId),
 
-    /// A clause that indicates that any version of a package C is selected.
-    /// In SAT terms: (C_selected v ¬Cj)
+    /// An implication from a solvable to a shared requires or condition helper.
+    /// In SAT terms: (helper ∨ ¬solvable).
     AnyOf(VariableId, VariableId),
 }
 
