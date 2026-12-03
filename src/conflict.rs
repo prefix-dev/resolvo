@@ -1879,6 +1879,14 @@ impl Candidate {
     }
 }
 
+/// A requirement shared by alternative dependency paths: either the exact
+/// same requirement, or a package required with possibly different ranges.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ImpliedRequirement<N> {
+    Exact(Requirement),
+    Package(N),
+}
+
 /// What the clauses of a conflict graph imply about which candidates cannot
 /// be installed once some requested requirements are installed. Every
 /// conclusion follows from the clauses, so the report never names a
@@ -1886,6 +1894,8 @@ impl Candidate {
 struct Implications<N> {
     /// The candidates of each requirement; empty for a missing dependency.
     options: HashMap<Requirement, Vec<Candidate>>,
+    /// The package of a requirement whose alternatives all have the same name.
+    requirement_names: HashMap<Requirement, N>,
     /// The requirements of each candidate.
     requires: HashMap<Candidate, Vec<Requirement>>,
     /// The candidates each candidate rules out with a `constrains`, one list
@@ -1966,8 +1976,24 @@ impl<N: SolverId> Implications<N> {
                     .map(|name| (candidate, name))
             })
             .collect();
+        let requirement_names = options
+            .keys()
+            .filter_map(|&requirement| {
+                let names: Vec<_> = requirement
+                    .version_sets(interner)
+                    .map(|version_set| interner.version_set_name(version_set))
+                    .unique()
+                    .collect();
+                if let [name] = names.as_slice() {
+                    Some((requirement, *name))
+                } else {
+                    None
+                }
+            })
+            .collect();
         Self {
             options,
+            requirement_names,
             requires,
             constrains: constrains
                 .into_iter()
@@ -1986,18 +2012,15 @@ impl<N: SolverId> Implications<N> {
     fn ruled_out_given(&self, specs: &[Requirement]) -> Option<HashSet<Candidate>> {
         let mut ruled_out = self.always_ruled_out.clone();
         loop {
-            let mut implied = HashMap::default();
-            let mut forced = HashSet::new();
-            for &spec in specs {
-                forced.extend(self.implied(spec, &ruled_out, &mut implied, &mut Vec::new()));
-            }
-            // For each forced requirement, the candidates one of which is
-            // installed.
-            let installed_from: Vec<Vec<Candidate>> = forced
+            let mut memo = HashMap::default();
+            let installed_from: Vec<_> = specs
                 .iter()
-                .map(|requirement| self.viable(*requirement, &ruled_out))
+                .flat_map(|&spec| {
+                    self.implied(spec, &ruled_out, &mut memo, &mut Vec::new())
+                        .into_values()
+                })
                 .collect();
-            if installed_from.iter().any(Vec::is_empty) {
+            if installed_from.iter().any(HashSet::is_empty) {
                 return None;
             }
             let newly_ruled_out: Vec<_> = self
@@ -2028,7 +2051,7 @@ impl<N: SolverId> Implications<N> {
         &self,
         candidate: Candidate,
         ruled_out: &HashSet<Candidate>,
-        installed_from: &[Vec<Candidate>],
+        installed_from: &[HashSet<Candidate>],
     ) -> bool {
         // A requirement without an installable candidate.
         let unsatisfiable_requirement = self.requires.get(&candidate).is_some_and(|requirements| {
@@ -2059,37 +2082,64 @@ impl<N: SolverId> Implications<N> {
         unsatisfiable_requirement || other_version_installed || constrains_installed
     }
 
-    /// The requirements that installing `requirement` implies: itself, and
-    /// those every one of its viable candidates implies. A cycle implies
+    /// Sets of candidates of which at least one must be installed for a requirement.
+    /// If every alternative requires the same package with different ranges,
+    /// their union is still required. Keep exact shared requirements too,
+    /// including disjunctions between different package names. A cycle implies
     /// nothing more, which keeps the result a safe underestimate.
     fn implied(
         &self,
         requirement: Requirement,
         ruled_out: &HashSet<Candidate>,
-        memo: &mut HashMap<Requirement, HashSet<Requirement>>,
+        memo: &mut HashMap<Requirement, HashMap<ImpliedRequirement<N>, HashSet<Candidate>>>,
         visiting: &mut Vec<Requirement>,
-    ) -> HashSet<Requirement> {
+    ) -> HashMap<ImpliedRequirement<N>, HashSet<Candidate>> {
         if let Some(implied) = memo.get(&requirement) {
             return implied.clone();
         }
+        let candidates = self.viable(requirement, ruled_out);
+        let mut implied = HashMap::default();
+        implied.insert(
+            ImpliedRequirement::Exact(requirement),
+            candidates.iter().copied().collect::<HashSet<_>>(),
+        );
+        if let Some(&name) = self.requirement_names.get(&requirement) {
+            implied.insert(
+                ImpliedRequirement::Package(name),
+                candidates.iter().copied().collect(),
+            );
+        }
         if visiting.contains(&requirement) {
-            return HashSet::from([requirement]);
+            return implied;
         }
         visiting.push(requirement);
-        let mut common: Option<HashSet<Requirement>> = None;
-        for candidate in self.viable(requirement, ruled_out) {
-            let mut of_candidate = HashSet::new();
+        let mut common: Option<HashMap<ImpliedRequirement<N>, HashSet<Candidate>>> = None;
+        for candidate in candidates {
+            let mut of_candidate: HashMap<_, HashSet<_>> = HashMap::default();
             for &required in self.requires.get(&candidate).into_iter().flatten() {
-                of_candidate.extend(self.implied(required, ruled_out, memo, visiting));
+                for (key, options) in self.implied(required, ruled_out, memo, visiting) {
+                    of_candidate.entry(key).or_default().extend(options);
+                }
             }
             common = Some(match common {
                 None => of_candidate,
-                Some(common) => common.intersection(&of_candidate).copied().collect(),
+                Some(mut common) => {
+                    common.retain(|key, options| {
+                        if let Some(required) = of_candidate.get(key) {
+                            options.extend(required);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    common
+                }
             });
         }
         visiting.pop();
-        let mut implied = common.unwrap_or_default();
-        implied.insert(requirement);
+        for (key, options) in common.into_iter().flatten() {
+            implied.entry(key).or_default().extend(options);
+        }
         memo.insert(requirement, implied.clone());
         implied
     }
