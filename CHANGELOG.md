@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/prefix-dev/resolvo/compare/resolvo-v0.12.2...resolvo-v0.13.0) - 2026-12-03
+
+### Added
+
+- *(conflict)* label the requirements conflicts point at ([#350](https://github.com/prefix-dev/resolvo/pull/350))
+- clearer unsat reports for requirements without candidates ([#344](https://github.com/prefix-dev/resolvo/pull/344))
+- clearer unsat reports (name conflict partners, show the culprit, deterministic blame) ([#336](https://github.com/prefix-dev/resolvo/pull/336))
+
+### Fixed
+
+- replace FrozenCopyMap with RefCell<HashMap> ([#355](https://github.com/prefix-dev/resolvo/pull/355))
+- encode conditions using matching candidates ([#351](https://github.com/prefix-dev/resolvo/pull/351))
+- preserve conditions in conflict-reporting hints ([#348](https://github.com/prefix-dev/resolvo/pull/348))
+- [**breaking**] let display_merged_solvables borrow from the solvables slice ([#345](https://github.com/prefix-dev/resolvo/pull/345))
+- re-derive encoder-assigned literals after backjumps and keep soft runs above their level ([#347](https://github.com/prefix-dev/resolvo/pull/347))
+- retain shared dependencies in requested conflict summaries ([#346](https://github.com/prefix-dev/resolvo/pull/346))
+- iterate all entries of a sparse Mapping ([#319](https://github.com/prefix-dev/resolvo/pull/319))
+
+### Other
+
+- check random problems against a SAT oracle ([#357](https://github.com/prefix-dev/resolvo/pull/357))
+- update condition_is_rederived_after_backtracking snapshot ([#354](https://github.com/prefix-dev/resolvo/pull/354))
+- add pull request template ([#349](https://github.com/prefix-dev/resolvo/pull/349))
+- cover unsat reports for cycles and shared subtrees ([#343](https://github.com/prefix-dev/resolvo/pull/343))
+- bump rand from 0.10.3 to 0.10.4 ([#334](https://github.com/prefix-dev/resolvo/pull/334))
+- bump ahash from 0.8.12 to 0.8.15 ([#337](https://github.com/prefix-dev/resolvo/pull/337))
+- *(ci)* bump actions-rust-lang/setup-rust-toolchain ([#331](https://github.com/prefix-dev/resolvo/pull/331))
+- *(ci)* bump prefix-dev/setup-pixi from 0.10.2 to 0.11.3 ([#329](https://github.com/prefix-dev/resolvo/pull/329))
+- *(ci)* bump MarcoIeni/release-plz-action from 0.5.139 to 0.5.148 ([#330](https://github.com/prefix-dev/resolvo/pull/330))
+- *(ci)* bump zgosalvez/github-actions-ensure-sha-pinned-actions ([#327](https://github.com/prefix-dev/resolvo/pull/327))
+- bump chumsky from 0.13.0 to 0.14.2 ([#333](https://github.com/prefix-dev/resolvo/pull/333))
+- bump clap from 4.6.7 to 4.6.10 ([#339](https://github.com/prefix-dev/resolvo/pull/339))
+- bump anyhow from 1.0.104 to 1.0.105 ([#338](https://github.com/prefix-dev/resolvo/pull/338))
+- bump insta from 1.48.0 to 1.49.0 ([#312](https://github.com/prefix-dev/resolvo/pull/312))
+- bump tokio from 1.53.1 to 1.54.1 ([#326](https://github.com/prefix-dev/resolvo/pull/326))
+- bump proptest from 1.11.0 to 1.12.0 ([#324](https://github.com/prefix-dev/resolvo/pull/324))
+- bump serde_json from 1.0.151 to 1.0.154 ([#323](https://github.com/prefix-dev/resolvo/pull/323))
+- test C++ bindings on macos-15-intel instead of the retired macOS-14 ([#340](https://github.com/prefix-dev/resolvo/pull/340))
+
 ## [0.12.2](https://github.com/prefix-dev/resolvo/compare/resolvo-v0.12.1...resolvo-v0.12.2) - 2026-10-08
 
 ### Other
