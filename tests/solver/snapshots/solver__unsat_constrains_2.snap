@@ -1,16 +1,8 @@
 ---
-source: tests/solver.rs
+source: tests/solver/main.rs
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of a
-└─ (A) a * cannot be installed because there are no viable options:
-   └─ a 1 | 2 would require
-      └─ b *, which cannot be installed because there are no viable options:
-         ├─ b 2 would require
-         │  └─ c >=2, <3, which cannot be installed because there are no viable options:
-         │     └─ c 2 would constrain
-         │        └─ a >=3, <4, which conflicts with a 1 | 2 (A)
-         └─ b 1 would require
-            └─ c >=1, <2, which cannot be installed because there are no viable options:
-               └─ c 1 would constrain
-                  └─ a >=3, <4, which conflicts with a 1 | 2 (A)
+└─ (A) a * → a 1 | 2 requires b *, which cannot be installed because there are no viable options:
+   ├─ b 2 requires c >=2, <3 → c 2 constrains a >=3, <4, which conflicts with a 1 | 2 (A)
+   └─ b 1 requires c >=1, <2 → c 1 constrains a >=3, <4, which conflicts with a 1 | 2 (A)

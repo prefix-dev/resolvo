@@ -1,0 +1,12 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+a * cannot be installed because there are no viable options:
+├─ a 3 requires shared * → (A) shared 1 requires missing *, for which no candidates were found.
+└─ a 2 requires bridge * → bridge 1 requires shared *, which cannot be installed; see (A)
+The following packages are incompatible because they require conflicting versions of b
+├─ (B) b >=2, <3 → b 2
+└─ a * → a 1 requires b >=1, <2 → b 1, which conflicts with b >=2, <3 (B)
+The conflict comes from these requested packages:
+└─ a * conflicts with b >=2, <3

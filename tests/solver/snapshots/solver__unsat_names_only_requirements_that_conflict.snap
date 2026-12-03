@@ -5,19 +5,10 @@ expression: error
 The following packages are incompatible because they require conflicting versions of python
 ├─ numpy * has the following options:
 │  ├─ numpy 200
-│  ├─ numpy 126 would require
-│  │  └─ python >=311, <312, which cannot be installed because there are no viable options:
-│  │     └─ python 311, which conflicts with python >=312, <313 (A)
-│  ├─ numpy 125 would require
-│  │  └─ python >=310, <311, which cannot be installed because there are no viable options:
-│  │     └─ python 310, which conflicts with python >=312, <313 (A)
-│  └─ numpy 124 would require
-│     └─ python >=39, <40, which cannot be installed because there are no viable options:
-│        └─ python 39, which conflicts with python >=312, <313 (A)
-├─ (A) python >=312, <313 can be installed with any of the following options:
-│  └─ python 312
-└─ scipy * cannot be installed because there are no viable options:
-   └─ scipy 301 | 302 | 303 would require
-      └─ numpy >=124, <127, which cannot be installed (as reported above)
+│  ├─ (A) numpy 126 requires python >=311, <312 → python 311, which conflicts with python >=312, <313 (D)
+│  ├─ (B) numpy 125 requires python >=310, <311 → python 310, which conflicts with python >=312, <313 (D)
+│  └─ (C) numpy 124 requires python >=39, <40 → python 39, which conflicts with python >=312, <313 (D)
+├─ (D) python >=312, <313 → python 312
+└─ scipy * → scipy 301 | 302 | 303 requires numpy >=124, <127, which cannot be installed; see (A), (B) and (C)
 The conflict comes from these requested packages:
 └─ scipy * conflicts with python >=312, <313

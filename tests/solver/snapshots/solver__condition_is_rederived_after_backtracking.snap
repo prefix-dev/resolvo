@@ -3,11 +3,7 @@ source: tests/solver/main.rs
 expression: "solve_for_snapshot(provider, &requirements, &[])"
 ---
 The following packages are incompatible because they require conflicting versions of c
-├─ c >=2, <3; if e * can be installed with any of the following options:
-│  └─ c 2
-└─ e >=1, <2 cannot be installed because there are no viable options:
-   └─ e 1 would require
-      └─ c >=3, <5, which cannot be installed because there are no viable options:
-         └─ c 3, which conflicts with c 2 reported above.
+├─ (A) c >=2, <3; if e * → c 2
+└─ e >=1, <2 → e 1 requires c >=3, <5 → c 3, which conflicts with c >=2, <3 (A)
 The conflict comes from these requested packages:
 └─ e >=1, <2 conflicts with c >=2, <3; if e *

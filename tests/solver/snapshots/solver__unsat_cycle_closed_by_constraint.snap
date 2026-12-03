@@ -4,11 +4,7 @@ expression: error
 ---
 The following packages are incompatible because they require conflicting versions of a
 └─ a * | b * cannot be installed because there are no viable options:
-   ├─ a 2 would require
-   │  └─ b *, which cannot be installed because there are no viable options:
-   │     └─ b 4 would require
-   │        ├─ (A) a *, which cannot be installed (as reported above)
-   │        └─ c *, which cannot be installed because there are no viable options:
-   │           └─ c 4 would constrain
-   │              └─ a >=0, <1, which conflicts with a 2 (A)
-   └─ b 4 (as reported above)
+   ├─ (A) a 2 requires b * → (B) b 4 would require
+   │  ├─ (C) a *, which cannot be installed; see (A)
+   │  └─ c * → c 4 constrains a >=0, <1, which conflicts with a 2 (C)
+   └─ b 4; see (B)

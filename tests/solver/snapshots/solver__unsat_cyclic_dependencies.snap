@@ -4,11 +4,7 @@ expression: error
 ---
 The following packages are incompatible
 └─ b * cannot be installed because there are no viable options:
-   ├─ b 2 would require
-   │  └─ c *, which cannot be installed because there are no viable options:
-   │     └─ c 1 would require
-   │        ├─ b >=2, <100, which cannot be installed (as reported above)
-   │        └─ b >=0, <2, which cannot be installed because there are no viable options:
-   │           └─ b 1 would require
-   │              └─ c *, which cannot be installed (as reported above)
-   └─ b 1 (as reported above)
+   ├─ (A) b 2 requires c * → (B) c 1 would require
+   │  ├─ b >=2, <100, which cannot be installed; see (A)
+   │  └─ b >=0, <2 → (C) b 1 requires c *, which cannot be installed; see (B)
+   └─ b 1; see (C)

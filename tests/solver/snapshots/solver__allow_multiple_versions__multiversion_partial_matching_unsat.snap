@@ -4,7 +4,6 @@ expression: "solve_unsat(provider(), &[\"kernel 1\", \"kernel 2\", \"driver 2; i
 ---
 No candidates were found for driver >=2, <3; if kernel >=1, <2.
 The following packages are incompatible
-└─ kernel >=1, <2 can be installed with any of the following options:
-   └─ kernel 1
+└─ kernel >=1, <2 → kernel 1
 The conflict comes from these requested packages:
 └─ driver >=2, <3; if kernel >=1, <2 conflicts with kernel >=1, <2

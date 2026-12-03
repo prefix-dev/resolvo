@@ -1,14 +1,9 @@
 ---
-source: tests/solver.rs
+source: tests/solver/main.rs
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of b
-├─ a * can be installed with any of the following options:
-│  └─ a 9 | 10 would require
-│     └─ (A) b >=50, <100, which can be installed with any of the following options:
-│        └─ b 50
-└─ c * cannot be installed because there are no viable options:
-   └─ c 8 | 10 would constrain
-      └─ b >=0, <50, which conflicts with b 50 (A)
+├─ a * → a 9 | 10 requires (A) b >=50, <100 → b 50
+└─ c * → c 8 | 10 constrains b >=0, <50, which conflicts with b 50 (A)
 The conflict comes from these requested packages:
 └─ c * conflicts with a *

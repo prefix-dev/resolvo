@@ -2,16 +2,10 @@
 source: tests/solver/main.rs
 expression: "solve_for_snapshot(provider, &requirements, &[])"
 ---
-a * cannot be installed because there are no viable options:
-└─ a 1 would require
-   └─ missing *; if c >=1, <3, for which no candidates were found.
+a * → a 1 requires missing *; if c >=1, <3, for which no candidates were found.
 The following packages are incompatible
 └─ x * can be installed with any of the following options:
-   ├─ x 2 would require
-   │  └─ c >=1, <2, which can be installed with any of the following options:
-   │     └─ c 1
-   └─ x 1 would require
-      └─ c >=2, <3, which can be installed with any of the following options:
-         └─ c 2
+   ├─ x 2 requires c >=1, <2 → c 1
+   └─ x 1 requires c >=2, <3 → c 2
 The conflict comes from these requested packages:
 └─ a * conflicts with x *

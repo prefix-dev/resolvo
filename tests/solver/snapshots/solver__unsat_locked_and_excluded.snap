@@ -3,8 +3,5 @@ source: tests/solver/main.rs
 expression: "solve_snapshot(provider, &[\"asdf\"])"
 ---
 The following packages are incompatible
-└─ asdf * cannot be installed because there are no viable options:
-   └─ asdf 1 would require
-      └─ c >=2, <3, which cannot be installed because there are no viable options:
-         └─ c 2
+└─ asdf * → asdf 1 requires c >=2, <3 → c 2
 └─ c 1 is locked, but another version is required as reported above

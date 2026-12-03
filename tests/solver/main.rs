@@ -482,11 +482,7 @@ fn test_unsat_no_candidates_with_root_requirement() {
         ]);
         let error = solve_unsat(provider, specs);
         insta::allow_duplicates! {
-            insta::assert_snapshot!(error, @r"
-            asdf * cannot be installed because there are no viable options:
-            └─ asdf 1 would require
-               └─ c >=2, <3, for which no candidates were found.
-            ");
+            insta::assert_snapshot!(error, @"asdf * → asdf 1 requires c >=2, <3, for which no candidates were found.");
         }
     }
 }
@@ -774,6 +770,23 @@ fn test_unsat_shared_layers_reported_once() {
         ("y2", 1, vec!["missing"]),
     ]);
     let error = solve_unsat(provider, &["x0 | y0"]);
+    insta::assert_snapshot!(error);
+}
+
+#[test]
+fn test_unsat_labels_across_missing_and_conflicting_sections() {
+    // The shared missing dependency is labelled in the first section; the
+    // version conflict in the second section must use a different label.
+    let provider = BundleBoxProvider::from_packages(&[
+        ("a", 3, vec!["shared"]),
+        ("a", 2, vec!["bridge"]),
+        ("bridge", 1, vec!["shared"]),
+        ("shared", 1, vec!["missing"]),
+        ("a", 1, vec!["b 1"]),
+        ("b", 1, vec![]),
+        ("b", 2, vec![]),
+    ]);
+    let error = solve_unsat(provider, &["a", "b 2"]);
     insta::assert_snapshot!(error);
 }
 
@@ -1472,12 +1485,9 @@ fn test_conditional_unsolvable() {
 
     let requirements = provider.requirements(&["foo", "bar"]);
     assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @"
-    foo * cannot be installed because there are no viable options:
-    └─ foo 1 would require
-       └─ baz >=2, <3; if bar *, for which no candidates were found.
+    foo * → foo 1 requires baz >=2, <3; if bar *, for which no candidates were found.
     The following packages are incompatible
-    └─ bar * can be installed with any of the following options:
-       └─ bar 1
+    └─ bar * → bar 1
     The conflict comes from these requested packages:
     └─ foo * conflicts with bar *
     ");
@@ -1499,14 +1509,9 @@ fn test_conditional_unsat_does_not_blame_satisfiable_subset() {
     );
     assert_snapshot!(error, @"
     The following packages are incompatible because they require conflicting versions of b
-    ├─ (A) b >=2, <3 can be installed with any of the following options:
-    │  └─ b 2
-    ├─ c * can be installed with any of the following options:
-    │  └─ c 1
-    └─ a * cannot be installed because there are no viable options:
-       └─ a 1 would require
-          └─ b >=1, <2; if c *, which cannot be installed because there are no viable options:
-             └─ b 1, which conflicts with b >=2, <3 (A)
+    ├─ (A) b >=2, <3 → b 2
+    ├─ c * → c 1
+    └─ a * → a 1 requires b >=1, <2; if c * → b 1, which conflicts with b >=2, <3 (A)
     The conflict comes from these requested packages:
     └─ a * conflicts with b >=2, <3 and c *
     ");
@@ -1543,12 +1548,8 @@ fn test_conditional_unsolvable_after_backjump() {
     let requirements = provider.requirements(&["c 2; if e", "p", "e"]);
     assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @"
     The following packages are incompatible because they require conflicting versions of c
-    ├─ (A) c >=2, <3; if e * can be installed with any of the following options:
-    │  └─ c 2
-    └─ e * cannot be installed because there are no viable options:
-       └─ e 1 would require
-          └─ c >=3, <5, which cannot be installed because there are no viable options:
-             └─ c 3, which conflicts with c >=2, <3 (A)
+    ├─ (A) c >=2, <3; if e * → c 2
+    └─ e * → e 1 requires c >=3, <5 → c 3, which conflicts with c >=2, <3 (A)
     The conflict comes from these requested packages:
     └─ e * conflicts with c >=2, <3; if e *
     ");
@@ -1574,16 +1575,9 @@ fn test_conditional_conflict_requires_matching_version() {
     ];
     assert_snapshot!(solve_unsat(BundleBoxProvider::from_packages(&packages), &["a", "b 2", "c", "d"]), @"
     The following packages are incompatible because they require conflicting versions of b
-    ├─ (A) b >=2, <3 can be installed with any of the following options:
-    │  └─ b 2
-    ├─ d * can be installed with any of the following options:
-    │  └─ d 1 would require
-    │     └─ c >=1, <2, which can be installed with any of the following options:
-    │        └─ c 1
-    └─ a * cannot be installed because there are no viable options:
-       └─ a 1 would require
-          └─ b >=1, <2; if c >=1, <2, which cannot be installed because there are no viable options:
-             └─ b 1, which conflicts with b >=2, <3 (A)
+    ├─ (A) b >=2, <3 → b 2
+    ├─ d * → d 1 requires c >=1, <2 → c 1
+    └─ a * → a 1 requires b >=1, <2; if c >=1, <2 → b 1, which conflicts with b >=2, <3 (A)
     The conflict comes from these requested packages:
     └─ a * conflicts with b >=2, <3 and d *
     ");
@@ -1608,31 +1602,21 @@ fn test_conditional_conflict_and_or() {
     ];
     assert_snapshot!(solve_unsat(BundleBoxProvider::from_packages(&packages), &["a", "b 2", "c", "d", "e"]), @"
     The following packages are incompatible because they require conflicting versions of b
-    ├─ (A) b >=2, <3 can be installed with any of the following options:
-    │  └─ b 2
-    ├─ c * can be installed with any of the following options:
-    │  └─ c 1
-    ├─ e * can be installed with any of the following options:
-    │  └─ e 1
-    └─ a * cannot be installed because there are no viable options:
-       └─ a 1 would require
-          └─ b >=1, <2; if ((d * or e *) and c *), which cannot be installed because there are no viable options:
-             └─ b 1, which conflicts with b >=2, <3 (A)
+    ├─ (A) b >=2, <3 → b 2
+    ├─ c * → c 1
+    ├─ e * → e 1
+    └─ a * → a 1 would require
+       └─ b >=1, <2; if ((d * or e *) and c *) → b 1, which conflicts with b >=2, <3 (A)
     The conflict comes from these requested packages:
     └─ a * conflicts with b >=2, <3, c * and e *
     ");
     assert_snapshot!(solve_unsat(BundleBoxProvider::from_packages(&packages), &["a", "b 2", "c", "e"]), @"
     The following packages are incompatible because they require conflicting versions of b
-    ├─ (A) b >=2, <3 can be installed with any of the following options:
-    │  └─ b 2
-    ├─ c * can be installed with any of the following options:
-    │  └─ c 1
-    ├─ e * can be installed with any of the following options:
-    │  └─ e 1
-    └─ a * cannot be installed because there are no viable options:
-       └─ a 1 would require
-          └─ b >=1, <2; if ((d * or e *) and c *), which cannot be installed because there are no viable options:
-             └─ b 1, which conflicts with b >=2, <3 (A)
+    ├─ (A) b >=2, <3 → b 2
+    ├─ c * → c 1
+    ├─ e * → e 1
+    └─ a * → a 1 would require
+       └─ b >=1, <2; if ((d * or e *) and c *) → b 1, which conflicts with b >=2, <3 (A)
     The conflict comes from these requested packages:
     └─ a * conflicts with b >=2, <3, c * and e *
     ");
@@ -1663,15 +1647,11 @@ fn test_conditional_conflict_keeps_alternative_conditions() {
     };
     assert_snapshot!(solve_unsat(provider(), &["a", "c", "d"]), @"
     a * cannot be installed because there are no viable options:
-    ├─ a 1 x would require
-    │  └─ b *; if c *, for which no candidates were found.
-    └─ a 1 y would require
-       └─ b *; if d *, for which no candidates were found.
+    ├─ a 1 x requires b *; if c *, for which no candidates were found.
+    └─ a 1 y requires b *; if d *, for which no candidates were found.
     The following packages are incompatible
-    ├─ c * can be installed with any of the following options:
-    │  └─ c 1
-    └─ d * can be installed with any of the following options:
-       └─ d 1
+    ├─ c * → c 1
+    └─ d * → d 1
     The conflict comes from these requested packages:
     └─ a * conflicts with c * and d *
     ");
@@ -1787,23 +1767,17 @@ fn test_condition_on_multi_version_package_is_enforced() {
         let requirements = provider.requirements(&["a", "c 1", "c 2"]);
         solve_for_snapshot(provider, &requirements, &[])
     });
-    assert_snapshot!(partial, @r"
-    a * cannot be installed because there are no viable options:
-    └─ a 1 would require
-       └─ b *; if c >=2, <3, for which no candidates were found.
+    assert_snapshot!(partial, @"
+    a * → a 1 requires b *; if c >=2, <3, for which no candidates were found.
     The following packages are incompatible
-    └─ c >=2, <3 can be installed with any of the following options:
-       └─ c 2
+    └─ c >=2, <3 → c 2
     The conflict comes from these requested packages:
     └─ a * conflicts with c >=2, <3
     ");
-    assert_snapshot!(all, @r"
-    a * cannot be installed because there are no viable options:
-    └─ a 1 would require
-       └─ b *; if c *, for which no candidates were found.
+    assert_snapshot!(all, @"
+    a * → a 1 requires b *; if c *, for which no candidates were found.
     The following packages are incompatible
-    └─ c >=1, <2 can be installed with any of the following options:
-       └─ c 1
+    └─ c >=1, <2 → c 1
     The conflict comes from these requested packages:
     └─ a * conflicts with c >=1, <2
     ");
@@ -1929,11 +1903,7 @@ fn test_condition_ignores_unlisted_soft_candidate() {
 fn test_condition_on_requiring_candidate() {
     let mut provider = BundleBoxProvider::from_packages(&[("a", 1, vec!["b; if a"])]);
     let requirements = provider.requirements(&["a"]);
-    assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @r"
-    a * cannot be installed because there are no viable options:
-    └─ a 1 would require
-       └─ b *, for which no candidates were found.
-    ");
+    assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @"a * → a 1 requires b *, for which no candidates were found.");
 }
 
 #[test]
@@ -2137,12 +2107,9 @@ fn test_lazy_conditional_late_arriving_conflict_is_reported() {
     // is unsolvable.
     let requirements = provider.requirements(&["foo", "bar"]);
     assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @"
-    foo * cannot be installed because there are no viable options:
-    └─ foo 1 would require
-       └─ bla >=2, <3; if bar *, for which no candidates were found.
+    foo * → foo 1 requires bla >=2, <3; if bar *, for which no candidates were found.
     The following packages are incompatible
-    └─ bar * can be installed with any of the following options:
-       └─ bar 1
+    └─ bar * → bar 1
     The conflict comes from these requested packages:
     └─ foo * conflicts with bar *
     ");

@@ -1,8 +1,5 @@
 ---
-source: tests/solver.rs
+source: tests/solver/main.rs
 expression: error
 ---
-a >=0, <1000 cannot be installed because there are no viable options:
-└─ a 41 would require
-   └─ B >=0, <20, for which no candidates were found.
-
+a >=0, <1000 → a 41 requires B >=0, <20, for which no candidates were found.

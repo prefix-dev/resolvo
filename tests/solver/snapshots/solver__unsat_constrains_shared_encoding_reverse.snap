@@ -1,15 +1,9 @@
 ---
 source: tests/solver/main.rs
-assertion_line: 1403
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of b
-├─ x * can be installed with any of the following options:
-│  └─ x 1 would require
-│     └─ (A) b >=1, <2, which can be installed with any of the following options:
-│        └─ b 1
-└─ a * cannot be installed because there are no viable options:
-   └─ a 1 would constrain
-      └─ b >=5, <100, which conflicts with b 1 (A)
+├─ x * → x 1 requires (A) b >=1, <2 → b 1
+└─ a * → a 1 constrains b >=5, <100, which conflicts with b 1 (A)
 The conflict comes from these requested packages:
 └─ a * conflicts with x *

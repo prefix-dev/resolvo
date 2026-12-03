@@ -3,14 +3,9 @@ source: tests/solver/main.rs
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of d
-├─ (A) d >=3, <4 can be installed with any of the following options:
-│  └─ d 3
+├─ (A) d >=3, <4 → d 3
 └─ a >=3, <4 cannot be installed because there are no viable options:
-   ├─ a 3 x would require
-   │  └─ d >=1, <2, which cannot be installed because there are no viable options:
-   │     └─ d 1, which conflicts with d >=3, <4 (A)
-   └─ a 3 y would require
-      └─ d >=2, <3, which cannot be installed because there are no viable options:
-         └─ d 2, which conflicts with d >=3, <4 (A)
+   ├─ a 3 x requires d >=1, <2 → d 1, which conflicts with d >=3, <4 (A)
+   └─ a 3 y requires d >=2, <3 → d 2, which conflicts with d >=3, <4 (A)
 The conflict comes from these requested packages:
 └─ a >=3, <4 conflicts with d >=3, <4

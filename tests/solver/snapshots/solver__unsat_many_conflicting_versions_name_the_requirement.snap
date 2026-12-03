@@ -5,17 +5,12 @@ expression: error
 The following packages are incompatible because they require conflicting versions of node
 └─ app * cannot be installed because there are no viable options:
    ├─ app 3 would require
-   │  ├─ (A) node >=12, <13, which can be installed with any of the following options:
-   │  │  └─ node 12
-   │  └─ helper *, which cannot be installed because there are no viable options:
-   │     └─ helper 1 would require
-   │        └─ node >=1, <9, which cannot be installed because there are no viable options:
-   │           └─ node 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8, which conflicts with node >=12, <13 (A)
+   │  ├─ (A) node >=12, <13 → node 12
+   │  └─ helper * → (B) helper 1 requires node >=1, <9, which cannot be installed because there are no viable options:
+   │     └─ node 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8, which conflicts with node >=12, <13 (A)
    ├─ app 2 would require
-   │  ├─ (B) helper *, which cannot be installed (as reported above)
-   │  └─ node >=11, <12, which cannot be installed because there are no viable options:
-   │     └─ node 11, which conflicts with helper * (B)
+   │  ├─ (C) helper *, which cannot be installed; see (B)
+   │  └─ node >=11, <12 → node 11, which conflicts with helper * (C)
    └─ app 1 would require
-      ├─ (C) helper *, which cannot be installed (as reported above)
-      └─ node >=10, <11, which cannot be installed because there are no viable options:
-         └─ node 10, which conflicts with helper * (C)
+      ├─ (D) helper *, which cannot be installed; see (B)
+      └─ node >=10, <11 → node 10, which conflicts with helper * (D)

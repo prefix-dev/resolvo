@@ -35,12 +35,9 @@ If resolvo is unable to find a solution it outputs a human-readable error messag
 
 ```
 The following packages are incompatible because they require conflicting versions of suitcase-utils
-├─ (A) suitcase-utils >=54, <100 can be installed with any of the following options:
-│  └─ suitcase-utils 54
-└─ bluesky-widgets >=0, <100 cannot be installed because there are no viable options:
-   └─ bluesky-widgets 42 would require
-      └─ suitcase-utils >=0, <54, which cannot be installed because there are no viable options:
-         └─ suitcase-utils 53, which conflicts with suitcase-utils >=54, <100 (A)
+├─ (A) suitcase-utils >=54, <100 → suitcase-utils 54
+└─ bluesky-widgets >=0, <100 → bluesky-widgets 42 would require
+   └─ suitcase-utils >=0, <54 → suitcase-utils 53, which conflicts with suitcase-utils >=54, <100 (A)
 The conflict comes from these requested packages:
 └─ bluesky-widgets >=0, <100 conflicts with suitcase-utils >=54, <100
 ```

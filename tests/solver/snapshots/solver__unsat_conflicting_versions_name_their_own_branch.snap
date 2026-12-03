@@ -5,20 +5,13 @@ expression: error
 The following packages are incompatible because they require conflicting versions of node
 └─ app * cannot be installed because there are no viable options:
    ├─ app 3 would require
-   │  ├─ (A) node >=5, <6, which can be installed with any of the following options:
-   │  │  └─ node 5
+   │  ├─ (A) node >=5, <6 → node 5
    │  └─ helper *, which cannot be installed because there are no viable options:
-   │     ├─ helper 2 would require
-   │     │  └─ node >=2, <3, which cannot be installed because there are no viable options:
-   │     │     └─ node 2, which conflicts with node >=5, <6 (A)
-   │     └─ helper 1 would require
-   │        └─ node >=1, <2, which cannot be installed because there are no viable options:
-   │           └─ node 1, which conflicts with node >=5, <6 (A)
+   │     ├─ (B) helper 2 requires node >=2, <3 → node 2, which conflicts with node >=5, <6 (A)
+   │     └─ (C) helper 1 requires node >=1, <2 → node 1, which conflicts with node >=5, <6 (A)
    ├─ app 2 would require
-   │  ├─ (B) helper *, which cannot be installed (as reported above)
-   │  └─ node >=4, <5, which cannot be installed because there are no viable options:
-   │     └─ node 4, which conflicts with helper * (B)
+   │  ├─ (D) helper *, which cannot be installed; see (B) and (C)
+   │  └─ node >=4, <5 → node 4, which conflicts with helper * (D)
    └─ app 1 would require
-      ├─ node >=3, <4, which cannot be installed because there are no viable options:
-      │  └─ node 3, which conflicts with helper * (C)
-      └─ (C) helper *, which cannot be installed (as reported above)
+      ├─ node >=3, <4 → node 3, which conflicts with helper * (E)
+      └─ (E) helper *, which cannot be installed; see (B) and (C)

@@ -944,6 +944,7 @@ enum ChildOrder {
     Last,
 }
 
+#[derive(Clone)]
 struct Indenter {
     levels: Vec<ChildOrder>,
     top_level_indent: bool,
@@ -1624,6 +1625,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         f: &mut Formatter<'_>,
         top_level_edges: &[EdgeReference<'_, ConflictEdge<I::SolvableId>>],
         top_level_indent: bool,
+        next_label: &mut usize,
     ) -> fmt::Result {
         pub enum DisplayOp {
             /// A requirement of the candidate at the end of the path.
@@ -1649,6 +1651,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let graph = &self.graph.graph;
         let installable_nodes = &self.installable_set;
         let mut reported = HashSet::new();
+        let mut candidate_lines = HashMap::default();
         let mut lines: Vec<ReportLine<I::SolvableId>> = Vec::new();
 
         // Note: we are only interested in requires edges here
@@ -1682,7 +1685,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
 
         while let Some((node, indenter)) = stack.pop() {
             let top_level = indenter.is_at_top_level();
-            let indent = indenter.get_indent();
+            let indent = indenter.clone();
 
             match node {
                 DisplayOp::Requirement(requirement, edges, path) => {
@@ -1725,6 +1728,17 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             || installable_nodes.contains(nx)
                             || !only_forbids_multiple(*nx)
                     };
+                    // A partially reported set of alternatives is not a chain,
+                    // even when only one new candidate is printed below it.
+                    let single_candidate = edges
+                        .iter()
+                        .map(|&edge| graph.edge_endpoints(edge).unwrap().1)
+                        .filter(is_listed)
+                        .filter_map(|nx| graph[nx].solvable())
+                        .map(|solvable| self.group_of(solvable).key)
+                        .unique()
+                        .count()
+                        == 1;
                     // When every candidate that would be listed was already
                     // explained earlier in the tree, refer back to it instead
                     // of printing an empty or repeated subtree.
@@ -1742,11 +1756,22 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     if !missing && explained_above {
                         let state = if installable { "can" } else { "cannot" };
                         let text = if top_level {
-                            format!("{req} {state} be installed (as reported above)")
+                            format!("{req} {state} be installed")
                         } else {
-                            format!("{req}, which {state} be installed (as reported above)")
+                            format!("{req}, which {state} be installed")
                         };
-                        lines.push(ReportLine::requirement(indent, child_path, line, text));
+                        let references = edges
+                            .iter()
+                            .map(|&edge| graph.edge_endpoints(edge).unwrap().1)
+                            .filter(is_listed)
+                            .filter_map(|nx| graph[nx].solvable())
+                            .filter_map(|solvable| candidate_lines.get(&solvable).copied())
+                            .sorted()
+                            .dedup()
+                            .collect();
+                        let mut report = ReportLine::requirement(indent, child_path, line, text);
+                        report.ending = ReportEnding::References(references);
+                        lines.push(report);
                     } else if missing {
                         let text = self.fmt_missing(top_level, &[requirement]);
                         lines.push(ReportLine::requirement(indent, child_path, line, text));
@@ -1798,6 +1823,12 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         if let Some((_, first)) = children.first_mut() {
                             first.set_last();
                         }
+                        if single_candidate
+                            && children.len() == 1
+                            && let Some(line) = lines.last_mut()
+                        {
+                            line.ending = ReportEnding::Child(format!("{req} → "));
+                        }
                         stack.extend(children);
                     } else {
                         // Package cannot be installed (the conflicting requirement is further down
@@ -1831,6 +1862,12 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             .collect();
                         if let Some((_, first)) = children.first_mut() {
                             first.set_last();
+                        }
+                        if single_candidate
+                            && children.len() == 1
+                            && let Some(line) = lines.last_mut()
+                        {
+                            line.ending = ReportEnding::Child(format!("{req} → "));
                         }
                         stack.extend(children);
                     }
@@ -1899,14 +1936,21 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     // siblings were laid out. Refer back to it rather than
                     // skipping the line, which would leave the branch open.
                     if !reported.insert(SolvableIdOrRoot::from(group.key.0)) {
-                        lines.push(ReportLine::text(
-                            indent,
-                            path,
-                            format!("{} (as reported above)", self.display_solvables(&group.ids)),
-                        ));
+                        let mut line =
+                            ReportLine::text(indent, path, self.display_solvables(&group.ids));
+                        line.ending = ReportEnding::References(
+                            candidate_lines
+                                .get(&group.key.0)
+                                .copied()
+                                .into_iter()
+                                .collect(),
+                        );
+                        lines.push(line);
                         continue;
                     }
                     reported.extend(group.ids.iter().copied().map(SolvableIdOrRoot::from));
+                    candidate_lines
+                        .extend(group.ids.iter().map(|&solvable| (solvable, lines.len())));
                     let version = self.display_solvables(&group.ids);
 
                     let excluded = graph
@@ -2055,13 +2099,22 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         if !children.is_empty() {
                             children[0].1.set_last();
                         }
+                        if children.len() == 1
+                            && let Some(line) = lines.last_mut()
+                        {
+                            let verb = match constraint_line {
+                                ConstraintLine::AfterRequirements => "requires",
+                                ConstraintLine::OnlyConstraints => "constrains",
+                            };
+                            line.ending = ReportEnding::Child(format!("{version} {verb} "));
+                        }
                         stack.extend(children);
                     }
                 }
             }
         }
 
-        write_labelled(f, &lines)
+        write_labelled(f, &lines, next_label)
     }
 }
 
@@ -2154,7 +2207,7 @@ impl<S: SolverId> ConflictTarget<S> {
 /// requirement lines that conflict lines point at can be labelled in the
 /// order they are printed.
 struct ReportLine<S> {
-    indent: String,
+    indent: Indenter,
     /// The ancestors of the line. For a requirement line this ends with its
     /// parent, for a candidate line with the requirement above it.
     path: Vec<PathStep>,
@@ -2162,23 +2215,32 @@ struct ReportLine<S> {
     /// line points at it.
     requirement: Option<RequirementLine<S>>,
     text: String,
-    /// The requirement lines this line conflicts with, listed after `text`.
-    conflicts_with: Vec<ConflictTarget<S>>,
+    ending: ReportEnding<S>,
+}
+
+/// How a line continues after its text, or a shorter prefix when its only
+/// child can be printed inline. References use uncompressed line indices so
+/// labels still identify the exact requirement or candidate inside a chain.
+enum ReportEnding<S> {
+    End,
+    Child(String),
+    References(Vec<usize>),
+    Conflicts(Vec<ConflictTarget<S>>),
 }
 
 impl<S> ReportLine<S> {
-    fn text(indent: String, path: Vec<PathStep>, text: String) -> Self {
+    fn text(indent: Indenter, path: Vec<PathStep>, text: String) -> Self {
         Self {
             indent,
             path,
             requirement: None,
             text,
-            conflicts_with: Vec::new(),
+            ending: ReportEnding::End,
         }
     }
 
     fn requirement(
-        indent: String,
+        indent: Indenter,
         path: Vec<PathStep>,
         requirement: RequirementLine<S>,
         text: String,
@@ -2190,32 +2252,42 @@ impl<S> ReportLine<S> {
     }
 
     fn conflict(
-        indent: String,
+        indent: Indenter,
         path: Vec<PathStep>,
         text: String,
         conflicts_with: Vec<ConflictTarget<S>>,
     ) -> Self {
         Self {
-            conflicts_with,
+            ending: ReportEnding::Conflicts(conflicts_with),
             ..Self::text(indent, path, text)
         }
     }
 }
 
-/// Writes the lines, labelling every requirement line that a conflict line
-/// points at with `(A)`, `(B)`, .. in the order they are printed.
-fn write_labelled<S: SolverId>(f: &mut Formatter<'_>, lines: &[ReportLine<S>]) -> fmt::Result {
+/// Writes labelled explanations and folds single-child chains onto one line
+/// when they fit within 120 columns. Branches and long chains retain their
+/// tree structure; no requirement, condition or alternative is removed.
+fn write_labelled<S: SolverId>(
+    f: &mut Formatter<'_>,
+    lines: &[ReportLine<S>],
+    next_label: &mut usize,
+) -> fmt::Result {
     // The lines each conflict line points at, in print order. Of the ones
     // that read the same, only the first is named.
     let targets: Vec<Vec<(String, Option<usize>)>> = lines
         .iter()
-        .map(|line| {
-            line.conflicts_with
+        .map(|line| match &line.ending {
+            ReportEnding::Conflicts(conflicts) => conflicts
                 .iter()
                 .map(|target| target.resolve(lines))
                 .sorted_by_key(|(_, at)| at.unwrap_or(usize::MAX))
                 .unique_by(|(text, _)| text.clone())
-                .collect()
+                .collect(),
+            ReportEnding::References(references) => references
+                .iter()
+                .map(|&at| (String::new(), Some(at)))
+                .collect(),
+            ReportEnding::End | ReportEnding::Child(_) => Vec::new(),
         })
         .collect();
     let labels: HashMap<usize, usize> = targets
@@ -2225,28 +2297,77 @@ fn write_labelled<S: SolverId>(f: &mut Formatter<'_>, lines: &[ReportLine<S>]) -
         .sorted()
         .dedup()
         .enumerate()
-        .map(|(label, at)| (at, label))
+        .map(|(label, at)| (at, *next_label + label))
+        .collect();
+    *next_label += labels.len();
+
+    let rendered: Vec<String> = lines
+        .iter()
+        .zip(&targets)
+        .enumerate()
+        .map(|(at, (line, targets))| {
+            let targets = targets
+                .iter()
+                .map(|(text, at)| match at.and_then(|at| labels.get(&at)) {
+                    Some(&label) if text.is_empty() => format!("({})", label_for(label)),
+                    Some(&label) => format!("{text} ({})", label_for(label)),
+                    None => text.clone(),
+                })
+                .collect::<Vec<_>>();
+            let mut text = match labels.get(&at) {
+                Some(&label) => format!("({}) {}", label_for(label), line.text),
+                None => line.text.clone(),
+            };
+            match &line.ending {
+                ReportEnding::References(_) => text.push_str("; see "),
+                ReportEnding::End | ReportEnding::Child(_) | ReportEnding::Conflicts(_) => {}
+            }
+            match targets.as_slice() {
+                [] => {}
+                [one] => text.push_str(one),
+                [rest @ .., last] => text.push_str(&format!("{} and {last}", rest.join(", "))),
+            }
+            text
+        })
         .collect();
 
-    for (at, (line, targets)) in lines.iter().zip(&targets).enumerate() {
-        write!(f, "{}", line.indent)?;
-        if let Some(&label) = labels.get(&at) {
-            write!(f, "({}) ", label_for(label))?;
+    let mut collapsed_levels = Vec::new();
+    let mut inline = false;
+    let mut width = 0;
+    for (at, line) in lines.iter().enumerate() {
+        let level = line.indent.levels.len() - 1;
+        collapsed_levels.retain(|&collapsed| collapsed < level);
+        if inline {
+            collapsed_levels.push(level);
+        } else {
+            let mut indent = line.indent.clone();
+            indent.levels = indent
+                .levels
+                .into_iter()
+                .enumerate()
+                .filter_map(|(level, order)| (!collapsed_levels.contains(&level)).then_some(order))
+                .collect();
+            let indent = indent.get_indent();
+            width = indent.chars().count();
+            write!(f, "{indent}")?;
         }
-        write!(f, "{}", line.text)?;
-        let targets = targets
-            .iter()
-            .map(|(text, at)| match at.and_then(|at| labels.get(&at)) {
-                Some(&label) => format!("{text} ({})", label_for(label)),
-                None => text.clone(),
-            })
-            .collect::<Vec<_>>();
-        match targets.as_slice() {
-            [] => {}
-            [one] => write!(f, "{one}")?,
-            [rest @ .., last] => write!(f, "{} and {last}", rest.join(", "))?,
+        inline = false;
+        if let ReportEnding::Child(prefix) = &line.ending
+            && let Some(child) = rendered.get(at + 1)
+        {
+            let prefix = match labels.get(&at) {
+                Some(&label) => format!("({}) {prefix}", label_for(label)),
+                None => prefix.clone(),
+            };
+            if width + prefix.chars().count() + child.chars().count() <= 120 {
+                write!(f, "{prefix}")?;
+                width += prefix.chars().count();
+                inline = true;
+            }
         }
-        writeln!(f)?;
+        if !inline {
+            writeln!(f, "{}", rendered[at])?;
+        }
     }
     Ok(())
 }
@@ -2679,6 +2800,7 @@ impl<N: SolverId> Implications<N> {
 
 impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut next_label = 0;
         let (top_level_missing, top_level_conflicts): (Vec<_>, _) = self
             .graph
             .graph
@@ -2686,7 +2808,7 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
             .partition(|e| self.missing_set.contains(&e.target()));
 
         if !top_level_missing.is_empty() {
-            self.fmt_graph(f, &top_level_missing, false)?;
+            self.fmt_graph(f, &top_level_missing, false, &mut next_label)?;
         }
 
         if !top_level_conflicts.is_empty() {
@@ -2703,7 +2825,7 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
                     rest.join(", ")
                 )?,
             }
-            self.fmt_graph(f, &top_level_conflicts, true)?;
+            self.fmt_graph(f, &top_level_conflicts, true, &mut next_label)?;
 
             // Conflicts caused by locked dependencies. Every `Lock` clause
             // produces its own root edge, one per forbidden candidate, so the
