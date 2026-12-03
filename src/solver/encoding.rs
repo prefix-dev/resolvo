@@ -243,12 +243,23 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         }
     }
 
-    /// Encode rules and variables for the given solvables.
+    /// Encode rules and variables for `root`: the root, or a soft requirement
+    /// the solver installs on top of an earlier solution.
     pub async fn encode(
-        self,
-        solvable_ids: impl IntoIterator<Item = SolvableIdOrRoot<D::SolvableId>>,
+        mut self,
+        root: SolvableIdOrRoot<D::SolvableId>,
     ) -> Result<Vec<ClauseId>, Box<dyn Any>> {
-        self.encode_with_deferred(solvable_ids, Vec::new()).await
+        // A soft requirement is installed without a requires clause, so give it
+        // the forbid-multiple and at-least-one clauses that a requires clause
+        // gives its candidates. Without them, another version of the package
+        // could be installed too, and conditions on the package would not see
+        // it.
+        if let Some(solvable) = root.solvable() {
+            let name_id = self.cache.provider().solvable_name(solvable);
+            let variable = self.state.variable_map.intern_solvable(solvable);
+            self.register_forbid_target(name_id, variable);
+        }
+        self.encode_with_deferred([root], Vec::new()).await
     }
 
     /// Encode rules and variables for the given solvables, additionally
@@ -288,6 +299,14 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
 
         self.add_pending_forbid_clauses();
         self.add_pending_at_least_one_clauses();
+
+        // A conflicting clause has no valid watches. A restart that keeps the
+        // literals falsifying it (the earlier solution of a soft requirement)
+        // leaves propagation blind to it, so check it like the clauses whose
+        // literals the encoder assigns.
+        self.state
+            .late_clauses
+            .extend_from_slice(&self.conflicting_clauses);
 
         Ok(self.conflicting_clauses)
     }
@@ -387,13 +406,11 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             self.add_locked_package_clauses(locked_solvable_id, &package_candidates.candidates);
         }
 
-        // Add clauses for externally excluded candidates.
+        // Add clauses for externally excluded candidates. A candidate that is
+        // already installed, such as a soft requirement, is reported as a
+        // conflicting clause.
         for &(solvable, reason) in &package_candidates.excluded {
-            let variable = self.add_exclusion_clause(solvable.into(), reason);
-            debug_assert!(
-                self.state.decision_tracker.assigned_value(variable) != Some(true),
-                "it cannot be possible that the excluded candidate is already uninstallable"
-            )
+            self.add_exclusion_clause(solvable.into(), reason);
         }
     }
 
@@ -658,6 +675,7 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
                         .decision_tracker
                         .try_add_decision(Decision::new(gate, false, clause_id), self.level)
                         .expect("a freshly allocated gate variable cannot already be assigned");
+                    self.state.late_clauses.push(clause_id);
                 }
 
                 gate
@@ -669,19 +687,13 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         let (watched_literals, kind) = WatchedLiterals::any_of(gate, parent);
         let clause_id = self.state.add_clause(watched_literals, kind);
 
-        // Track the requirer so a backtrack that strands the gate can be
-        // repaired (see [`SolverState::force_stuck_gates`]).
-        self.state
-            .requires_gate_requirers
-            .entry(gate)
-            .or_default()
-            .push((parent, clause_id));
-
         // Honor assignments already made for either end of the implication.
-        let forced = match (
-            self.state.decision_tracker.assigned_value(parent),
-            self.state.decision_tracker.assigned_value(gate),
-        ) {
+        let parent_value = self.state.decision_tracker.assigned_value(parent);
+        let gate_value = self.state.decision_tracker.assigned_value(gate);
+        if parent_value == Some(true) || gate_value == Some(false) {
+            self.state.late_clauses.push(clause_id);
+        }
+        let forced = match (parent_value, gate_value) {
             (Some(true), Some(false)) => {
                 // The requirer is installed but the gate is already false.
                 self.conflicting_clauses.push(clause_id);
@@ -779,6 +791,7 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
                                 self.level,
                             )
                             .expect("a freshly allocated variable cannot be assigned false");
+                        self.state.late_clauses.push(clause_id);
                     }
                 }
 
@@ -825,7 +838,7 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         &mut self,
         solvable_id: SolvableIdOrRoot<D::SolvableId>,
         reason: StringId,
-    ) -> VariableId {
+    ) {
         let variable = self.state.variable_map.intern_solvable_or_root(solvable_id);
 
         // Allocate a clause for the exclusion
@@ -840,8 +853,6 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         if self.state.decision_tracker.assigned_value(variable) == Some(true) {
             self.conflicting_clauses.push(clause_id)
         }
-
-        variable
     }
 
     /// Enqueues retrieving the dependencies for a solvable.
@@ -1157,14 +1168,13 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
     /// clauses for the packages that are reachable from a requirement as an
     /// optimization.
     fn add_pending_forbid_clauses(&mut self) {
-        for (name_id, candidate_var) in
-            self.pending_forbid_clauses
-                .drain(..)
-                .flat_map(|(name_id, candidate_vars)| {
-                    candidate_vars
-                        .into_iter()
-                        .map(move |candidate_var| (name_id, candidate_var))
-                })
+        for (name_id, candidate_var) in std::mem::take(&mut self.pending_forbid_clauses)
+            .into_iter()
+            .flat_map(|(name_id, candidate_vars)| {
+                candidate_vars
+                    .into_iter()
+                    .map(move |candidate_var| (name_id, candidate_var))
+            })
         {
             // Add forbid constraints for this solvable on all other
             // solvables that have been visited already for the same
@@ -1192,10 +1202,12 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
                     }
 
                     // Add a decision if a decision has already been made for one of the literals.
-                    let set_literal = match (
-                        literal_a.eval(self.state.decision_tracker.map()),
-                        literal_b.eval(self.state.decision_tracker.map()),
-                    ) {
+                    let value_a = literal_a.eval(self.state.decision_tracker.map());
+                    let value_b = literal_b.eval(self.state.decision_tracker.map());
+                    if value_a == Some(false) || value_b == Some(false) {
+                        self.state.late_clauses.push(clause_id);
+                    }
+                    let set_literal = match (value_a, value_b) {
                         (Some(false), None) => Some(literal_b),
                         (None, Some(false)) => Some(literal_a),
                         (Some(false), Some(false)) => {
@@ -1232,12 +1244,10 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
                 .at_most_one_trackers
                 .insert(name_id, other_solvables);
 
-            if variable_is_new {
-                if let Some(at_least_one_variable) = self.state.at_least_one_tracker.get(name_id) {
-                    let (watched_literals, kind) =
-                        WatchedLiterals::any_of(at_least_one_variable, candidate_var);
-                    self.state.add_clause(watched_literals, kind);
-                }
+            if variable_is_new
+                && let Some(at_least_one_variable) = self.state.at_least_one_tracker.get(name_id)
+            {
+                self.add_at_least_one_clause(at_least_one_variable, candidate_var);
             }
         }
     }
@@ -1258,7 +1268,8 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
     ///
     /// See [`super::conditions`] for more information about conditions.
     fn add_pending_at_least_one_clauses(&mut self) {
-        for (name_id, at_least_one_variable) in self.new_at_least_one_packages.drain(..) {
+        for (name_id, at_least_one_variable) in std::mem::take(&mut self.new_at_least_one_packages)
+        {
             // Find the at-most-one tracker for the package. We want to reuse the same
             // variables.
             // Collect variable IDs to avoid borrowing at_most_one_trackers
@@ -1272,26 +1283,39 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
 
             // Add clauses for the existing variables.
             for helper_var in variables {
-                let (watched_literals, kind) =
-                    WatchedLiterals::any_of(at_least_one_variable, helper_var);
-                let clause_id = self.state.add_clause(watched_literals, kind);
-
-                // Assign true if any of the variables is true.
-                if self.state.decision_tracker.assigned_value(helper_var) == Some(true) {
-                    self.state
-                        .decision_tracker
-                        .try_add_decision(
-                            Decision::new(at_least_one_variable, true, clause_id),
-                            self.level,
-                        )
-                        .expect("the at least one variable must be undecided");
-                }
+                self.add_at_least_one_clause(at_least_one_variable, helper_var);
             }
 
             // Record that we have a variable for this package.
             self.state
                 .at_least_one_tracker
                 .set(name_id, Some(at_least_one_variable));
+        }
+    }
+
+    /// Adds the clause `(at_least_one ∨ ¬variable)`, which turns the
+    /// at-least-one variable of a package true when `variable` is. Because
+    /// watches never see an assignment made before the clause existed, an
+    /// already true `variable` is propagated here.
+    fn add_at_least_one_clause(&mut self, at_least_one_variable: VariableId, variable: VariableId) {
+        let (watched_literals, kind) = WatchedLiterals::any_of(at_least_one_variable, variable);
+        let clause_id = self.state.add_clause(watched_literals, kind);
+
+        if self.state.decision_tracker.assigned_value(variable) != Some(true) {
+            return;
+        }
+        self.state.late_clauses.push(clause_id);
+        if self
+            .state
+            .decision_tracker
+            .try_add_decision(
+                Decision::new(at_least_one_variable, true, clause_id),
+                self.level,
+            )
+            .is_err()
+        {
+            // The at-least-one variable was already derived false.
+            self.conflicting_clauses.push(clause_id);
         }
     }
 }

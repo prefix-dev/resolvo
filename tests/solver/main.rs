@@ -1063,6 +1063,97 @@ fn test_solve_with_soft_requirement_forbid_clause_conflict() {
     "###);
 }
 
+/// A soft requirement is subject to the conditions on its package: `a 2`
+/// fires `b 2; if a`, which has no candidates, so `a 2` cannot be installed.
+#[test]
+fn test_soft_requirement_fires_condition() {
+    let mut provider =
+        BundleBoxProvider::from_packages(&[("a", 1, vec![]), ("a", 2, vec![]), ("b", 1, vec![])]);
+    let requirements = provider.requirements(&["b 2; if a"]);
+    let extra_solvables = [provider.solvable_id("a", 2)];
+
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new()
+        .requirements(requirements)
+        .soft_requirements(extra_solvables);
+    let solved = solver.solve(problem).unwrap();
+
+    let result = transaction_to_string(solver.provider(), &solved);
+    assert_snapshot!(result, @"");
+}
+
+/// The soft requirement `s` needs `d`. `d 2` conflicts with the installed
+/// `r 1` and `d 1` does not, so the conflict on `d 2` must not backjump below
+/// `s` and drop it.
+#[test]
+fn test_soft_requirement_survives_backjump_below_its_level() {
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("r", 1.into(), &[], &[]);
+    provider.add_package("s", 1.into(), &["d"], &[]);
+    provider.add_package("d", 2.into(), &[], &["r 2..3"]);
+    provider.add_package("d", 1.into(), &[], &[]);
+    let requirements = provider.requirements(&["r"]);
+    let extra_solvables = [provider.solvable_id("s", 1)];
+
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new()
+        .requirements(requirements)
+        .soft_requirements(extra_solvables);
+    let solved = solver.solve(problem).unwrap();
+
+    let result = transaction_to_string(solver.provider(), &solved);
+    assert_snapshot!(result, @r"
+    d=1
+    r=1
+    s=1
+    ");
+}
+
+/// Installing the soft requirement `c 2` fires `b 5..8; if b 0..3` of the
+/// installed `a 2`, which is false under the hard solution. `c 2` cannot be
+/// installed.
+#[test]
+fn test_soft_requirement_falsifying_earlier_solution() {
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("b", 1.into(), &[], &[]);
+    provider.add_package("a", 3.into(), &["b"], &[]);
+    provider.add_package("c", 2.into(), &["b"], &[]);
+    provider.add_package("a", 2.into(), &["b 5..8; if b 0..3"], &[]);
+    provider.add_package("b", 3.into(), &["c 5..6"], &[]);
+    provider.exclude("a", 3, "it is externally excluded");
+    provider.hint_dependencies_available = true;
+    let requirements = provider.requirements(&["a"]);
+    let extra_solvables = [provider.solvable_id("c", 2)];
+
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new()
+        .requirements(requirements)
+        .soft_requirements(extra_solvables);
+    let solved = solver.solve(problem).unwrap();
+
+    let result = transaction_to_string(solver.provider(), &solved);
+    assert_snapshot!(result, @r"
+    a=2
+    ");
+}
+
+/// A soft requirement on an excluded solvable whose package is first loaded
+/// during the soft run is dropped.
+#[test]
+fn test_soft_requirement_on_excluded_solvable() {
+    let mut provider =
+        BundleBoxProvider::from_packages(&[("a", 1, vec!["b"]), ("b", 1, vec!["a"])]);
+    provider.exclude("a", 1, "it is retracted");
+    let extra_solvables = [provider.solvable_id("a", 1)];
+
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new().soft_requirements(extra_solvables);
+    let solved = solver.solve(problem).unwrap();
+
+    let result = transaction_to_string(solver.provider(), &solved);
+    assert_snapshot!(result, @"");
+}
+
 #[test]
 fn test_solve_with_additional_with_constrains() {
     let mut provider = BundleBoxProvider::from_packages(&[
@@ -1299,6 +1390,33 @@ fn test_conditional_unsolvable() {
     The following packages are incompatible
     └─ bar * can be installed with any of the following options:
        └─ bar 1
+    "###);
+}
+
+/// The condition of `c 2; if e` is encoded with `e`'s at-least-one variable
+/// while `p` adds a decision level above `e`. The conflict on `c 2` backjumps
+/// below that level, which must not leave the requirement unenforced.
+#[test]
+fn test_conditional_unsolvable_after_backjump() {
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("e", 1, vec!["c 3..5"]),
+        ("p", 1, vec![]),
+        ("p", 2, vec![]),
+        ("c", 3, vec![]),
+        ("c", 2, vec![]),
+    ]);
+
+    let requirements = provider.requirements(&["c 2; if e", "p", "e"]);
+    assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @r###"
+    The following packages are incompatible because they require conflicting versions of c
+    ├─ c >=2, <3 can be installed with any of the following options:
+    │  └─ c 2
+    └─ e * cannot be installed because there are no viable options:
+       └─ e 1 would require
+          └─ c >=3, <5, which cannot be installed because there are no viable options:
+             └─ c 3, which conflicts with c 2 reported above.
+    The conflict comes from these requested packages:
+    └─ e * conflicts with c >=2, <3
     "###);
 }
 
