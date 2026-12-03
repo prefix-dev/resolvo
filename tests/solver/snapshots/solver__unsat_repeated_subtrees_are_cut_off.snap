@@ -1,0 +1,33 @@
+---
+source: tests/solver/main.rs
+expression: error
+---
+The following packages are incompatible because they require conflicting versions of node
+└─ app * cannot be installed because there are no viable options:
+   ├─ app 6 would require
+   │  ├─ (A) node >=7, <8, which can be installed with any of the following options:
+   │  │  └─ node 7
+   │  └─ helper *, which cannot be installed because there are no viable options:
+   │     └─ helper 1 would require
+   │        └─ node >=1, <2, which cannot be installed because there are no viable options:
+   │           └─ node 1, which conflicts with node >=7, <8 (A)
+   ├─ app 5 would require
+   │  ├─ (B) helper *, which cannot be installed (as reported above)
+   │  └─ node >=6, <7, which cannot be installed because there are no viable options:
+   │     └─ node 6, which conflicts with helper * (B)
+   ├─ app 4 would require
+   │  ├─ (C) helper *, which cannot be installed (as reported above)
+   │  └─ node >=5, <6, which cannot be installed because there are no viable options:
+   │     └─ node 5, which conflicts with helper * (C)
+   ├─ app 3 would require
+   │  ├─ (D) helper *, which cannot be installed (as reported above)
+   │  └─ node >=4, <5, which cannot be installed because there are no viable options:
+   │     └─ node 4, which conflicts with helper * (D)
+   ├─ app 2 would require
+   │  ├─ (E) helper *, which cannot be installed (as reported above)
+   │  └─ node >=3, <4, which cannot be installed because there are no viable options:
+   │     └─ node 3, which conflicts with helper * (E)
+   └─ app 1 would require
+      ├─ (F) helper *, which cannot be installed (as reported above)
+      └─ node >=2, <3, which cannot be installed because there are no viable options:
+         └─ node 2, which conflicts with helper * (F)

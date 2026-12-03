@@ -1064,6 +1064,9 @@ pub struct DisplayUnsat<'i, I: Interner> {
     implications: Implications<I::NameId>,
     /// The graph node of each solvable in the conflict.
     node_of: HashMap<I::SolvableId, NodeIndex>,
+    /// The candidates of the packages of which two versions would be needed.
+    /// Any two of them with the same name cannot be installed together.
+    forbid_members: HashSet<NodeIndex>,
     interner: &'i I,
 }
 
@@ -1145,6 +1148,15 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             })
             .collect();
 
+        let forbid_members = graph
+            .graph
+            .edge_references()
+            .filter(|e| {
+                e.weight() == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
+            })
+            .flat_map(|e| [e.source(), e.target()])
+            .collect();
+
         Self {
             graph,
             merged_candidates,
@@ -1153,23 +1165,18 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             ambiguous,
             implications,
             node_of,
+            forbid_members,
             interner,
         }
     }
 
-    /// Writes the line for requirements that have no candidates. Several
+    /// The line for requirements that have no candidates. Several
     /// requirements come from merged candidates that each require one of
     /// them; all are on the same packages, so the first one stands for the
     /// rest.
-    fn fmt_missing(
-        &self,
-        f: &mut Formatter<'_>,
-        indent: &str,
-        top_level: bool,
-        requirements: &[ConditionalRequirement],
-    ) -> fmt::Result {
+    fn fmt_missing(&self, top_level: bool, requirements: &[ConditionalRequirement]) -> String {
         let Some(&first) = requirements.first() else {
-            return Ok(());
+            return String::new();
         };
         let mut req = first.display(self.interner).to_string();
         if requirements.len() > 1 {
@@ -1189,9 +1196,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             );
         }
         if top_level {
-            writeln!(f, "{indent}No candidates were found for {req}.")
+            format!("No candidates were found for {req}.")
         } else {
-            writeln!(f, "{indent}{req}, for which no candidates were found.")
+            format!("{req}, for which no candidates were found.")
         }
     }
 
@@ -1445,6 +1452,175 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         Ok(())
     }
 
+    /// The requirement line that `parent` prints `requirement` on. Only one
+    /// candidate of a merged group is printed, so the line belongs to the
+    /// group.
+    fn requirement_line(
+        &self,
+        parent: NodeIndex,
+        requirement: ConditionalRequirement,
+    ) -> RequirementLine<I::SolvableId> {
+        let parent = match self.graph.graph[parent].solvable() {
+            Some(solvable_id) => SolvableIdOrRoot::from(self.group_of(solvable_id).key.0),
+            None => SolvableIdOrRoot::root(),
+        };
+        RequirementLine {
+            parent,
+            requirement,
+        }
+    }
+
+    /// The requirement lines that bring in one of `partners` alongside a line
+    /// printed at `path`. Every ancestor on the path is installed together
+    /// with the line, and so is everything its other requirements bring in,
+    /// so those are searched. Candidates that cannot be installed next to the
+    /// path, other versions of a package on it, are not followed. When the
+    /// path brings in no partner, every line that requires one is returned.
+    fn conflicting_lines(
+        &self,
+        path: &[PathStep],
+        own: &[I::SolvableId],
+        partners: &HashSet<NodeIndex>,
+    ) -> Vec<FoundLine<I::SolvableId>> {
+        let graph = &self.graph.graph;
+        let mut on_path: HashSet<I::SolvableId> = own.iter().copied().collect();
+        for step in path {
+            if let Some(solvable_id) = graph[step.ancestor].solvable() {
+                on_path.extend(self.group_of(solvable_id).ids);
+            }
+        }
+        let path_names: HashSet<I::NameId> = on_path
+            .iter()
+            .map(|&solvable_id| self.interner.solvable_name(solvable_id))
+            .collect();
+        let conflicts_with_path = |nx: NodeIndex| {
+            graph[nx].solvable().is_some_and(|solvable_id| {
+                !on_path.contains(&solvable_id)
+                    && path_names.contains(&self.interner.solvable_name(solvable_id))
+            })
+        };
+
+        let mut found: Vec<FoundLine<I::SolvableId>> = Vec::new();
+        let add = |found: &mut Vec<FoundLine<I::SolvableId>>,
+                   line,
+                   via,
+                   branch: Option<Vec<PathStep>>,
+                   partner: NodeIndex| {
+            let Some(solvable_id) = graph[partner].solvable() else {
+                return;
+            };
+            match found
+                .iter_mut()
+                .find(|f| f.line == line && f.via == via && f.branch == branch)
+            {
+                Some(existing) => existing.partners.push(solvable_id),
+                None => found.push(FoundLine {
+                    line,
+                    via,
+                    branch,
+                    partners: vec![solvable_id],
+                }),
+            }
+        };
+        let mut visited = HashSet::new();
+        for (position, step) in path.iter().enumerate().rev() {
+            let branch = Some(path[..=position].to_vec());
+            // Nodes to search, each with the requirement of the ancestor it
+            // was reached through.
+            let mut queue: Vec<(NodeIndex, RequirementLine<I::SolvableId>)> = Vec::new();
+            let mut visit = |e: EdgeReference<'_, ConflictEdge<I::SolvableId>>,
+                             via: RequirementLine<I::SolvableId>,
+                             queue: &mut Vec<_>| {
+                let Some(requirement) = e.weight().try_requires() else {
+                    return;
+                };
+                if partners.contains(&e.target()) {
+                    add(
+                        &mut found,
+                        self.requirement_line(e.source(), requirement),
+                        via,
+                        branch.clone(),
+                        e.target(),
+                    );
+                }
+                if !conflicts_with_path(e.target()) && visited.insert(e.target()) {
+                    queue.push((e.target(), via));
+                }
+            };
+            for e in graph.edges(step.ancestor) {
+                if let Some(requirement) = e.weight().try_requires()
+                    && Some(requirement) != step.followed
+                {
+                    visit(
+                        e,
+                        self.requirement_line(step.ancestor, requirement),
+                        &mut queue,
+                    );
+                }
+            }
+            while let Some((nx, via)) = queue.pop() {
+                for e in graph.edges(nx) {
+                    visit(e, via, &mut queue);
+                }
+            }
+        }
+
+        if found.is_empty() {
+            for &partner in partners {
+                for e in graph.edges_directed(partner, Direction::Incoming) {
+                    if let Some(requirement) = e.weight().try_requires() {
+                        let line = self.requirement_line(e.source(), requirement);
+                        add(&mut found, line, line, None, partner);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The conflict line targets for `found`, naming either the requirement
+    /// each line prints or the `partners` it brings in.
+    fn conflict_targets(
+        &self,
+        found: Vec<FoundLine<I::SolvableId>>,
+        naming: Naming,
+    ) -> Vec<ConflictTarget<I::SolvableId>> {
+        found
+            .into_iter()
+            .map(|found| {
+                let (line_text, via_text) = match naming {
+                    // The label leads to the line with its condition.
+                    Naming::Requirements => (
+                        found
+                            .line
+                            .requirement
+                            .requirement
+                            .display(self.interner)
+                            .to_string(),
+                        found
+                            .via
+                            .requirement
+                            .requirement
+                            .display(self.interner)
+                            .to_string(),
+                    ),
+                    Naming::Versions => {
+                        let partners: Vec<_> = found.partners.into_iter().unique().collect();
+                        let versions = self.display_solvables(&partners);
+                        (versions.clone(), versions)
+                    }
+                };
+                ConflictTarget {
+                    line: found.line,
+                    line_text,
+                    via: found.via,
+                    via_text,
+                    branch: found.branch,
+                }
+            })
+            .collect()
+    }
+
     fn fmt_graph(
         &self,
         f: &mut Formatter<'_>,
@@ -1452,13 +1628,14 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         top_level_indent: bool,
     ) -> fmt::Result {
         pub enum DisplayOp {
-            Requirement(ConditionalRequirement, Vec<EdgeIndex>),
+            /// A requirement of the candidate at the end of the path.
+            Requirement(ConditionalRequirement, Vec<EdgeIndex>, Vec<PathStep>),
             /// Requirements on the same packages that have no candidates,
             /// one from each of the merged candidates that require them.
-            MissingRequirements(Vec<ConditionalRequirement>),
-            Candidate(NodeIndex),
+            MissingRequirements(Vec<ConditionalRequirement>, Vec<PathStep>),
+            Candidate(NodeIndex, Vec<PathStep>),
             /// A `constrains` of the candidate node on the version set.
-            Constraint(NodeIndex, VersionSetId, ConstraintLine),
+            Constraint(NodeIndex, VersionSetId, ConstraintLine, Vec<PathStep>),
         }
 
         /// Whether a candidate's `constrains` lines follow its requirements,
@@ -1474,6 +1651,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let graph = &self.graph.graph;
         let installable_nodes = &self.installable_set;
         let mut reported = HashSet::new();
+        let mut lines: Vec<ReportLine<I::SolvableId>> = Vec::new();
 
         // Note: we are only interested in requires edges here
         let indenter = Indenter::new(top_level_indent);
@@ -1493,7 +1671,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             })
             .map(|(version_set_id, edges)| {
                 (
-                    DisplayOp::Requirement(version_set_id, edges),
+                    DisplayOp::Requirement(version_set_id, edges, Vec::new()),
                     indenter.push_level(),
                 )
             })
@@ -1509,7 +1687,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             let indent = indenter.get_indent();
 
             match node {
-                DisplayOp::Requirement(requirement, edges) => {
+                DisplayOp::Requirement(requirement, edges, path) => {
                     debug_assert!(!edges.is_empty());
 
                     let installable = edges.iter().any(|&e| {
@@ -1519,7 +1697,15 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
 
                     let req = requirement.display(self.interner).to_string();
 
-                    let target_nx = graph.edge_endpoints(edges[0]).unwrap().1;
+                    let (parent_nx, target_nx) = graph.edge_endpoints(edges[0]).unwrap();
+                    let line = self.requirement_line(parent_nx, requirement);
+                    // The candidates below this line are installed together
+                    // with the parent and its ancestors.
+                    let mut child_path = path;
+                    child_path.push(PathStep {
+                        ancestor: parent_nx,
+                        followed: Some(requirement),
+                    });
                     let missing =
                         edges.len() == 1 && graph[target_nx] == ConflictNode::UnresolvedDependency;
                     // An option of an installable requirement whose only
@@ -1557,16 +1743,15 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         });
                     if !missing && explained_above {
                         let state = if installable { "can" } else { "cannot" };
-                        if top_level {
-                            writeln!(f, "{indent}{req} {state} be installed (as reported above)")?;
+                        let text = if top_level {
+                            format!("{req} {state} be installed (as reported above)")
                         } else {
-                            writeln!(
-                                f,
-                                "{indent}{req}, which {state} be installed (as reported above)"
-                            )?;
-                        }
+                            format!("{req}, which {state} be installed (as reported above)")
+                        };
+                        lines.push(ReportLine::requirement(indent, child_path, line, text));
                     } else if missing {
-                        self.fmt_missing(f, &indent, top_level, &[requirement])?;
+                        let text = self.fmt_missing(top_level, &[requirement]);
+                        lines.push(ReportLine::requirement(indent, child_path, line, text));
                     } else if installable {
                         let description = if edges.iter().any(|&edge| {
                             let (_, target) = graph
@@ -1578,11 +1763,17 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         } else {
                             "can be installed with any of the following options"
                         };
-                        if top_level {
-                            writeln!(f, "{indent}{req} {description}:")?;
+                        let text = if top_level {
+                            format!("{req} {description}:")
                         } else {
-                            writeln!(f, "{indent}{req}, which {description}:")?;
-                        }
+                            format!("{req}, which {description}:")
+                        };
+                        lines.push(ReportLine::requirement(
+                            indent,
+                            child_path.clone(),
+                            line,
+                            text,
+                        ));
 
                         // List every option, not only the installable ones:
                         // why the other options fail is often what the user
@@ -1599,7 +1790,12 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         let mut children: Vec<_> = self
                             .unreported_candidates(candidates, &reported)
                             .into_iter()
-                            .map(|nx| (DisplayOp::Candidate(nx), indenter.push_level()))
+                            .map(|nx| {
+                                (
+                                    DisplayOp::Candidate(nx, child_path.clone()),
+                                    indenter.push_level(),
+                                )
+                            })
                             .collect();
                         if let Some((_, first)) = children.first_mut() {
                             first.set_last();
@@ -1608,23 +1804,32 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     } else {
                         // Package cannot be installed (the conflicting requirement is further down
                         // the tree)
-                        if top_level {
-                            writeln!(
-                                f,
-                                "{indent}{req} cannot be installed because there are no viable options:"
-                            )?;
+                        let text = if top_level {
+                            format!(
+                                "{req} cannot be installed because there are no viable options:"
+                            )
                         } else {
-                            writeln!(
-                                f,
-                                "{indent}{req}, which cannot be installed because there are no viable options:"
-                            )?;
-                        }
+                            format!(
+                                "{req}, which cannot be installed because there are no viable options:"
+                            )
+                        };
+                        lines.push(ReportLine::requirement(
+                            indent,
+                            child_path.clone(),
+                            line,
+                            text,
+                        ));
 
                         let candidates = edges.iter().map(|&e| graph.edge_endpoints(e).unwrap().1);
                         let mut children: Vec<_> = self
                             .unreported_candidates(candidates, &reported)
                             .into_iter()
-                            .map(|nx| (DisplayOp::Candidate(nx), indenter.push_level()))
+                            .map(|nx| {
+                                (
+                                    DisplayOp::Candidate(nx, child_path.clone()),
+                                    indenter.push_level(),
+                                )
+                            })
                             .collect();
                         if let Some((_, first)) = children.first_mut() {
                             first.set_last();
@@ -1632,10 +1837,14 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         stack.extend(children);
                     }
                 }
-                DisplayOp::MissingRequirements(requirements) => {
-                    self.fmt_missing(f, &indent, top_level, &requirements)?;
+                DisplayOp::MissingRequirements(requirements, path) => {
+                    lines.push(ReportLine::text(
+                        indent,
+                        path,
+                        self.fmt_missing(top_level, &requirements),
+                    ));
                 }
-                DisplayOp::Constraint(candidate, version_set_id, line) => {
+                DisplayOp::Constraint(candidate, version_set_id, line, path) => {
                     let name = self
                         .interner
                         .display_name(self.interner.version_set_name(version_set_id));
@@ -1645,7 +1854,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         ConstraintLine::OnlyConstraints => "",
                     };
                     // The candidates this constraint rules out.
-                    let excluded: Vec<_> = graph
+                    let excluded: HashSet<NodeIndex> = graph
                         .edges(candidate)
                         .filter(|e| {
                             e.weight()
@@ -1653,47 +1862,54 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                                     version_set_id,
                                 ))
                         })
-                        .filter_map(|e| graph[e.target()].solvable())
+                        .map(|e| e.target())
                         .collect();
-                    if excluded.is_empty() {
-                        writeln!(
-                            f,
-                            "{indent}{prefix}{name} {version_set}, which conflicts with any installable versions previously reported",
-                        )?;
+                    let own = graph[candidate]
+                        .solvable()
+                        .map(|s| self.group_of(s).ids)
+                        .unwrap_or_default();
+                    // A constraint is a range, so the versions it rules out
+                    // say more than the requirement that brought them in.
+                    let conflicts_with = self.conflict_targets(
+                        self.conflicting_lines(&path, &own, &excluded),
+                        Naming::Versions,
+                    );
+                    if conflicts_with.is_empty() {
+                        lines.push(ReportLine::text(
+                            indent,
+                            path,
+                            format!(
+                                "{prefix}{name} {version_set}, which conflicts with any installable versions previously reported"
+                            ),
+                        ));
                     } else {
-                        writeln!(
-                            f,
-                            "{indent}{prefix}{name} {version_set}, which conflicts with {}{}",
-                            self.display_solvables(&excluded),
-                            reported_above(&excluded, &reported)
-                        )?;
+                        lines.push(ReportLine::conflict(
+                            indent,
+                            path,
+                            format!("{prefix}{name} {version_set}, which conflicts with "),
+                            conflicts_with,
+                        ));
                     }
                 }
-                DisplayOp::Candidate(candidate) => {
-                    let solvable_id = graph[candidate].solvable_or_root();
-                    let group = solvable_id.solvable().map(|s| self.group_of(s));
+                DisplayOp::Candidate(candidate, path) => {
+                    let Some(group) = graph[candidate].solvable().map(|s| self.group_of(s)) else {
+                        lines.push(ReportLine::text(indent, path, "<root>".to_string()));
+                        continue;
+                    };
 
                     // A sibling's subtree printed this candidate after the
                     // siblings were laid out. Refer back to it rather than
                     // skipping the line, which would leave the branch open.
-                    if !reported.insert(solvable_id) {
-                        if let Some(group) = &group {
-                            writeln!(
-                                f,
-                                "{indent}{} (as reported above)",
-                                self.display_solvables(&group.ids)
-                            )?;
-                        }
+                    if !reported.insert(SolvableIdOrRoot::from(group.key.0)) {
+                        lines.push(ReportLine::text(
+                            indent,
+                            path,
+                            format!("{} (as reported above)", self.display_solvables(&group.ids)),
+                        ));
                         continue;
                     }
-
-                    let version = match &group {
-                        Some(group) => {
-                            reported.extend(group.ids.iter().copied().map(SolvableIdOrRoot::from));
-                            self.display_solvables(&group.ids)
-                        }
-                        None => "<root>".to_string(),
-                    };
+                    reported.extend(group.ids.iter().copied().map(SolvableIdOrRoot::from));
+                    let version = self.display_solvables(&group.ids);
 
                     let excluded = graph
                         .edges_directed(candidate, Direction::Outgoing)
@@ -1706,33 +1922,52 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                             }
                             _ => None,
                         });
-                    // The versions of the same package this candidate cannot
-                    // be installed next to.
-                    let conflicting_versions: Vec<_> = graph
-                        .edges(candidate)
-                        .filter(|e| {
-                            e.weight()
-                                == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
-                        })
-                        .filter_map(|e| graph[e.target()].solvable())
-                        .collect();
+                    // Whether this candidate is blamed for needing a second
+                    // version of its package.
+                    let conflicts_with_version = graph.edges(candidate).any(|e| {
+                        e.weight()
+                            == &ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances)
+                    });
                     let is_leaf = graph.edges(candidate).next().is_none();
 
                     if let Some(excluded_reason) = excluded {
-                        writeln!(
-                            f,
-                            "{indent}{version} is excluded because {reason}",
-                            reason = self.interner.display_string(excluded_reason),
-                        )?;
+                        lines.push(ReportLine::text(
+                            indent,
+                            path,
+                            format!(
+                                "{version} is excluded because {reason}",
+                                reason = self.interner.display_string(excluded_reason),
+                            ),
+                        ));
                     } else if is_leaf {
-                        writeln!(f, "{indent}{version}")?;
-                    } else if !conflicting_versions.is_empty() {
-                        writeln!(
-                            f,
-                            "{indent}{version}, which conflicts with {}{}.",
-                            self.display_solvables(&conflicting_versions),
-                            reported_above(&conflicting_versions, &reported)
-                        )?;
+                        lines.push(ReportLine::text(indent, path, version));
+                    } else if conflicts_with_version {
+                        // Name the requirements that bring in another version
+                        // of the package on this branch of the tree, rather
+                        // than the version the blame was settled on, which
+                        // another branch may require.
+                        let name = self.interner.solvable_name(group.key.0);
+                        let partners: HashSet<NodeIndex> = self
+                            .forbid_members
+                            .iter()
+                            .copied()
+                            .filter(|&nx| {
+                                graph[nx].solvable().is_some_and(|other| {
+                                    self.interner.solvable_name(other) == name
+                                        && self.group_of(other).key != group.key
+                                })
+                            })
+                            .collect();
+                        let conflicts_with = self.conflict_targets(
+                            self.conflicting_lines(&path, &group.ids, &partners),
+                            Naming::Requirements,
+                        );
+                        lines.push(ReportLine::conflict(
+                            indent,
+                            path,
+                            format!("{version}, which conflicts with "),
+                            conflicts_with,
+                        ));
                     } else {
                         // A candidate can both require packages and constrain
                         // others; show both so a constraint is never reported
@@ -1745,6 +1980,11 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                         } else {
                             ConstraintLine::OnlyConstraints
                         };
+                        let mut own_path = path.clone();
+                        own_path.push(PathStep {
+                            ancestor: candidate,
+                            followed: None,
+                        });
                         let constraints = graph
                             .edges(candidate)
                             .filter_map(|e| match e.weight() {
@@ -1760,19 +2000,22 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                                         candidate,
                                         version_set_id,
                                         constraint_line,
+                                        own_path.clone(),
                                     ),
                                     indenter.push_level(),
                                 )
                             });
-                        let merged_missing = group
-                            .as_ref()
-                            .and_then(|group| self.merged_missing_requirements(&group.ids));
-                        let requirements: Vec<_> = match merged_missing {
+                        let requirements: Vec<_> = match self
+                            .merged_missing_requirements(&group.ids)
+                        {
                             Some(missing) => missing
                                 .into_iter()
                                 .map(|requirements| {
                                     (
-                                        DisplayOp::MissingRequirements(requirements),
+                                        DisplayOp::MissingRequirements(
+                                            requirements,
+                                            own_path.clone(),
+                                        ),
                                         indenter.push_level(),
                                     )
                                 })
@@ -1794,21 +2037,18 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                                 })
                                 .map(|(requirement, edges)| {
                                     (
-                                        DisplayOp::Requirement(requirement, edges),
+                                        DisplayOp::Requirement(requirement, edges, path.clone()),
                                         indenter.push_level(),
                                     )
                                 })
                                 .collect(),
                         };
 
-                        match constraint_line {
-                            ConstraintLine::AfterRequirements => {
-                                writeln!(f, "{indent}{version} would require")?
-                            }
-                            ConstraintLine::OnlyConstraints => {
-                                writeln!(f, "{indent}{version} would constrain")?
-                            }
-                        }
+                        let text = match constraint_line {
+                            ConstraintLine::AfterRequirements => format!("{version} would require"),
+                            ConstraintLine::OnlyConstraints => format!("{version} would constrain"),
+                        };
+                        lines.push(ReportLine::text(indent, path, text));
 
                         // The stack prints the last element first: constraints
                         // go first in the vector so they print after the
@@ -1823,23 +2063,206 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             }
         }
 
-        Ok(())
+        write_labelled(f, &lines)
     }
 }
 
-/// " reported above" when every solvable was already printed in the tree, so
-/// a back reference never points at a line that comes later.
-fn reported_above<S: SolverId>(
-    solvables: &[S],
-    reported: &HashSet<SolvableIdOrRoot<S>>,
-) -> &'static str {
-    if solvables
+/// An ancestor of a line in the report, and the requirement the branch to the
+/// line follows from it. `None` when the line belongs to the ancestor itself,
+/// such as its constraints, so all of its requirements hold next to it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PathStep {
+    ancestor: NodeIndex,
+    followed: Option<ConditionalRequirement>,
+}
+
+/// The requirement of a candidate group, or of the root. It is printed once
+/// in full and may be referred back to on other branches.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RequirementLine<S> {
+    parent: SolvableIdOrRoot<S>,
+    requirement: ConditionalRequirement,
+}
+
+/// What a conflict line names for the lines it points at.
+#[derive(Clone, Copy)]
+enum Naming {
+    /// The requirement each line prints.
+    Requirements,
+    /// The versions each line brings in that conflict.
+    Versions,
+}
+
+/// A requirement line found by [`DisplayUnsat::conflicting_lines`].
+struct FoundLine<S> {
+    /// The requirement that brings in the conflicting versions.
+    line: RequirementLine<S>,
+    /// The requirement of the ancestor on the path that `line` was reached
+    /// through. When the ancestor refers back to the subtree that holds
+    /// `line`, the conflict points at this line instead.
+    via: RequirementLine<S>,
+    /// The path up to that ancestor; `None` when the line may be anywhere in
+    /// the report.
+    branch: Option<Vec<PathStep>>,
+    /// The conflicting versions that `line` brings in.
+    partners: Vec<S>,
+}
+
+/// A requirement line a conflict line points at, with how to name it.
+struct ConflictTarget<S> {
+    line: RequirementLine<S>,
+    line_text: String,
+    via: RequirementLine<S>,
+    via_text: String,
+    branch: Option<Vec<PathStep>>,
+}
+
+impl<S: SolverId> ConflictTarget<S> {
+    /// Whether `line` is printed below the ancestor this target was found
+    /// through, on another of its requirements than the path to the conflict.
+    fn on_branch(&self, line: &ReportLine<S>) -> bool {
+        let Some(branch) = &self.branch else {
+            return true;
+        };
+        let Some((last, prefix)) = branch.split_last() else {
+            return false;
+        };
+        line.path.len() > prefix.len()
+            && line.path[..prefix.len()] == *prefix
+            && line.path[prefix.len()].ancestor == last.ancestor
+            && line.path[prefix.len()].followed != last.followed
+    }
+
+    /// The printed line this target names, and the text to name it with:
+    /// the line on its own branch, or the line on that branch that refers
+    /// back to the subtree holding it, or else its first printing.
+    fn resolve(&self, lines: &[ReportLine<S>]) -> (String, Option<usize>) {
+        let find = |requirement: RequirementLine<S>, on_branch: bool| {
+            lines.iter().position(|line| {
+                line.requirement == Some(requirement) && (!on_branch || self.on_branch(line))
+            })
+        };
+        if let Some(at) = find(self.line, true) {
+            (self.line_text.clone(), Some(at))
+        } else if let Some(at) = find(self.via, true) {
+            (self.via_text.clone(), Some(at))
+        } else {
+            (self.line_text.clone(), find(self.line, false))
+        }
+    }
+}
+
+/// A line of the report. Lines are laid out before they are written, so the
+/// requirement lines that conflict lines point at can be labelled in the
+/// order they are printed.
+struct ReportLine<S> {
+    indent: String,
+    /// The ancestors of the line. For a requirement line this ends with its
+    /// parent, for a candidate line with the requirement above it.
+    path: Vec<PathStep>,
+    /// The requirement line this is, which gets a label when a conflict
+    /// line points at it.
+    requirement: Option<RequirementLine<S>>,
+    text: String,
+    /// The requirement lines this line conflicts with, listed after `text`.
+    conflicts_with: Vec<ConflictTarget<S>>,
+}
+
+impl<S> ReportLine<S> {
+    fn text(indent: String, path: Vec<PathStep>, text: String) -> Self {
+        Self {
+            indent,
+            path,
+            requirement: None,
+            text,
+            conflicts_with: Vec::new(),
+        }
+    }
+
+    fn requirement(
+        indent: String,
+        path: Vec<PathStep>,
+        requirement: RequirementLine<S>,
+        text: String,
+    ) -> Self {
+        Self {
+            requirement: Some(requirement),
+            ..Self::text(indent, path, text)
+        }
+    }
+
+    fn conflict(
+        indent: String,
+        path: Vec<PathStep>,
+        text: String,
+        conflicts_with: Vec<ConflictTarget<S>>,
+    ) -> Self {
+        Self {
+            conflicts_with,
+            ..Self::text(indent, path, text)
+        }
+    }
+}
+
+/// Writes the lines, labelling every requirement line that a conflict line
+/// points at with `(A)`, `(B)`, .. in the order they are printed.
+fn write_labelled<S: SolverId>(f: &mut Formatter<'_>, lines: &[ReportLine<S>]) -> fmt::Result {
+    // The lines each conflict line points at, in print order. Of the ones
+    // that read the same, only the first is named.
+    let targets: Vec<Vec<(String, Option<usize>)>> = lines
         .iter()
-        .all(|&s| reported.contains(&SolvableIdOrRoot::from(s)))
-    {
-        " reported above"
-    } else {
-        ""
+        .map(|line| {
+            line.conflicts_with
+                .iter()
+                .map(|target| target.resolve(lines))
+                .sorted_by_key(|(_, at)| at.unwrap_or(usize::MAX))
+                .unique_by(|(text, _)| text.clone())
+                .collect()
+        })
+        .collect();
+    let labels: HashMap<usize, usize> = targets
+        .iter()
+        .flatten()
+        .filter_map(|(_, at)| *at)
+        .sorted()
+        .dedup()
+        .enumerate()
+        .map(|(label, at)| (at, label))
+        .collect();
+
+    for (at, (line, targets)) in lines.iter().zip(&targets).enumerate() {
+        write!(f, "{}", line.indent)?;
+        if let Some(&label) = labels.get(&at) {
+            write!(f, "({}) ", label_for(label))?;
+        }
+        write!(f, "{}", line.text)?;
+        let targets = targets
+            .iter()
+            .map(|(text, at)| match at.and_then(|at| labels.get(&at)) {
+                Some(&label) => format!("{text} ({})", label_for(label)),
+                None => text.clone(),
+            })
+            .collect::<Vec<_>>();
+        match targets.as_slice() {
+            [] => {}
+            [one] => write!(f, "{one}")?,
+            [rest @ .., last] => write!(f, "{} and {last}", rest.join(", "))?,
+        }
+        writeln!(f)?;
+    }
+    Ok(())
+}
+
+/// The `index`th label: `A`, `B`, .., `Z`, `AA`, `AB`, ..
+fn label_for(index: usize) -> String {
+    let mut label = String::new();
+    let mut index = index;
+    loop {
+        label.insert(0, char::from(b'A' + (index % 26) as u8));
+        if index < 26 {
+            return label;
+        }
+        index = index / 26 - 1;
     }
 }
 
@@ -2353,6 +2776,17 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_labels_continue_past_the_alphabet() {
+        assert_eq!(label_for(0), "A");
+        assert_eq!(label_for(25), "Z");
+        assert_eq!(label_for(26), "AA");
+        assert_eq!(label_for(51), "AZ");
+        assert_eq!(label_for(52), "BA");
+        assert_eq!(label_for(701), "ZZ");
+        assert_eq!(label_for(702), "AAA");
+    }
 
     #[test]
     fn test_indenter_without_top_level_indent() {

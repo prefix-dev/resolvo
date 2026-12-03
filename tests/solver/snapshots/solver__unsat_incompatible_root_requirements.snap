@@ -4,9 +4,9 @@ expression: error
 snapshot_kind: text
 ---
 The following packages are incompatible because they require conflicting versions of a
-├─ a >=5, <10 can be installed with any of the following options:
+├─ (A) a >=5, <10 can be installed with any of the following options:
 │  └─ a 5
 └─ a >=0, <4 cannot be installed because there are no viable options:
-   └─ a 2, which conflicts with a 5 reported above.
+   └─ a 2, which conflicts with a >=5, <10 (A)
 The conflict comes from these requested packages:
 └─ a >=0, <4 conflicts with a >=5, <10
