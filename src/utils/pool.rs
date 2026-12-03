@@ -1,5 +1,7 @@
 use std::{
     borrow::Borrow,
+    cell::RefCell,
+    collections::HashMap,
     fmt::{Display, Formatter},
     hash::Hash,
 };
@@ -7,7 +9,7 @@ use std::{
 use crate::{
     Condition, ConditionId,
     id::{NameId, SolvableId, StringId, VersionSetId, VersionSetUnionId},
-    internal::{arena::Arena, frozen_copy_map::FrozenCopyMap, small_vec::SmallVec},
+    internal::{arena::Arena, small_vec::SmallVec},
 };
 
 /// A solvable represents a single candidate of a package.
@@ -38,19 +40,19 @@ pub struct Pool<VS: VersionSet, N: PackageName = String> {
     package_names: Arena<NameId, N>,
 
     /// Map from package names to the id of their interned counterpart
-    pub(crate) names_to_ids: FrozenCopyMap<N, NameId, ahash::RandomState>,
+    names_to_ids: RefCell<HashMap<N, NameId, ahash::RandomState>>,
 
     /// Interned strings
     strings: Arena<StringId, String>,
 
     /// Map from package names to the id of their interned counterpart
-    pub(crate) string_to_ids: FrozenCopyMap<String, StringId, ahash::RandomState>,
+    string_to_ids: RefCell<HashMap<String, StringId, ahash::RandomState>>,
 
     /// Interned match specs
     pub(crate) version_sets: Arena<VersionSetId, (NameId, VS)>,
 
     /// Map from version set to the id of their interned counterpart
-    version_set_to_id: FrozenCopyMap<(NameId, VS), VersionSetId, ahash::RandomState>,
+    version_set_to_id: RefCell<HashMap<(NameId, VS), VersionSetId, ahash::RandomState>>,
 
     version_set_unions: Arena<VersionSetUnionId, SmallVec<VersionSetId>>,
 
@@ -58,7 +60,7 @@ pub struct Pool<VS: VersionSet, N: PackageName = String> {
     conditions: Arena<ConditionId, Condition>,
 
     /// Map from condition to its id
-    condition_to_id: FrozenCopyMap<Condition, ConditionId, ahash::RandomState>,
+    condition_to_id: RefCell<HashMap<Condition, ConditionId, ahash::RandomState>>,
 }
 
 impl<VS: VersionSet, N: PackageName> Default for Pool<VS, N> {
@@ -89,13 +91,13 @@ impl<VS: VersionSet, N: PackageName> Pool<VS, N> {
     /// Interns a generic string into the `Pool` and returns its `StringId`.
     /// Strings are deduplicated.
     pub fn intern_string(&self, name: impl Into<String> + AsRef<str>) -> StringId {
-        if let Some(id) = self.string_to_ids.get_copy(name.as_ref()) {
+        if let Some(id) = self.string_to_ids.borrow().get(name.as_ref()).copied() {
             return id;
         }
 
         let string = name.into();
         let id = self.strings.alloc(string.clone());
-        self.string_to_ids.insert_copy(string, id);
+        self.string_to_ids.borrow_mut().insert(string, id);
         id
     }
 
@@ -122,13 +124,13 @@ impl<VS: VersionSet, N: PackageName> Pool<VS, N> {
         NValue: IntoPackageName<N>,
         N: Borrow<NValue::Borrowed> + Clone,
     {
-        if let Some(id) = self.names_to_ids.get_copy(name.as_borrowed()) {
+        if let Some(id) = self.names_to_ids.borrow().get(name.as_borrowed()).copied() {
             return id;
         }
 
         let name = name.into_owned();
         let next_id = self.package_names.alloc(name.clone());
-        self.names_to_ids.insert_copy(name, next_id);
+        self.names_to_ids.borrow_mut().insert(name, next_id);
         next_id
     }
 
@@ -143,7 +145,7 @@ impl<VS: VersionSet, N: PackageName> Pool<VS, N> {
     /// the name has not previously been interned using
     /// [`Self::intern_package_name`].
     pub fn lookup_package_name(&self, name: &N) -> Option<NameId> {
-        self.names_to_ids.get_copy(name)
+        self.names_to_ids.borrow().get(name).copied()
     }
 
     /// Adds a solvable to a repo and returns it's [`SolvableId`].
@@ -183,13 +185,13 @@ impl<VS: VersionSet, N: PackageName> Pool<VS, N> {
     /// is inserted twice they will share the same [`VersionSetId`].
     pub fn intern_version_set(&self, package_name: NameId, version_set: VS) -> VersionSetId {
         let key = (package_name, version_set);
-        if let Some(entry) = self.version_set_to_id.get_copy(&key) {
-            entry
-        } else {
-            let id = self.version_sets.alloc(key.clone());
-            self.version_set_to_id.insert_copy(key, id);
-            id
+        if let Some(id) = self.version_set_to_id.borrow().get(&key).copied() {
+            return id;
         }
+
+        let id = self.version_sets.alloc(key.clone());
+        self.version_set_to_id.borrow_mut().insert(key, id);
+        id
     }
 
     /// Returns the version set associated with the provided id
@@ -242,11 +244,11 @@ impl<VS: VersionSet, N: PackageName> Pool<VS, N> {
     /// Conditions are deduplicated, so if the same condition is inserted
     /// twice the same `ConditionId` will be returned.
     pub fn intern_condition(&self, condition: Condition) -> ConditionId {
-        if let Some(id) = self.condition_to_id.get_copy(&condition) {
+        if let Some(id) = self.condition_to_id.borrow().get(&condition).copied() {
             return id;
         }
         let id = self.conditions.alloc(condition.clone());
-        self.condition_to_id.insert_copy(condition, id);
+        self.condition_to_id.borrow_mut().insert(condition, id);
         id
     }
 }
