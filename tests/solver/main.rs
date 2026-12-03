@@ -3096,7 +3096,7 @@ fn test_decide_queue_union_duplicate_name() {
     "###);
 }
 
-mod decide_queue_prop;
+mod random;
 
 /// A generated dependency graph: `(name, version, deps)` triples plus root specs.
 type GateFuzzGraph = (Vec<(String, u32, Vec<String>)>, Vec<String>);
