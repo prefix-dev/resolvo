@@ -223,7 +223,7 @@ pub(crate) struct SolverState<D: DependencyProvider> {
     learnt_why: Mapping<LearntClauseId, Vec<ClauseId>>,
     learnt_clause_ids: Vec<ClauseId>,
 
-    disjunctions: Arena<DisjunctionId, Disjunction>,
+    pub(crate) disjunctions: Arena<DisjunctionId, Disjunction>,
 
     clauses_added_for_package: <D::NameId as SolverId>::Set,
     clauses_added_for_solvable: WithRootSet<D::SolvableId>,
@@ -290,11 +290,6 @@ pub(crate) struct SolverState<D: DependencyProvider> {
     deferred_requirements:
         IndexMap<ConditionId, Vec<DeferredRequirement<D::SolvableId>>, ahash::RandomState>,
 
-    /// The root requirements on a single version set without a condition: the
-    /// ones every solution must satisfy. The unsat report names them next to
-    /// a requirement on the same package that has no candidates.
-    pub(crate) unconditional_root_requirements: Vec<VersionSetId>,
-
     #[cfg(feature = "diagnostics")]
     propagation_counters: PropagationCounters,
 }
@@ -326,7 +321,6 @@ impl<D: DependencyProvider> Default for SolverState<D> {
             max_activity: 0.0,
             decide_queue: Default::default(),
             deferred_requirements: Default::default(),
-            unconditional_root_requirements: Default::default(),
             #[cfg(feature = "diagnostics")]
             propagation_counters: Default::default(),
         }
@@ -532,17 +526,6 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
         self.state
             .decide_queue
             .set_standard_activity_params(self.activity_add > 0.0 && self.activity_decay >= 0.0);
-
-        self.state.unconditional_root_requirements = problem
-            .requirements
-            .iter()
-            .filter_map(
-                |requirement| match (requirement.condition, requirement.requirement) {
-                    (None, Requirement::Single(version_set)) => Some(version_set),
-                    (Some(_), _) | (None, Requirement::Union(_)) => None,
-                },
-            )
-            .collect();
 
         // Construct the root dependencies from the problem
         let root_dependencies = Dependencies::Known(KnownDependencies {

@@ -12,8 +12,8 @@ use petgraph::{
 };
 
 use crate::{
-    DenseIndex, DependencyProvider, Interner, Requirement, SolvableId, SolverId, StringId,
-    VariableId, VersionSetId,
+    Condition, ConditionId, ConditionalRequirement, DenseIndex, DependencyProvider, Interner,
+    LogicalOperator, Requirement, SolvableId, SolverId, StringId, VariableId, VersionSetId,
     internal::{id::ClauseId, solver_id::SolvableIdOrRoot},
     runtime::AsyncRuntime,
     solver::{Solver, clause::Clause, variable_map::VariableOrigin},
@@ -51,6 +51,7 @@ impl Conflict {
             DiGraph::<ConflictNode<D::SolvableId>, ConflictEdge<D::SolvableId>>::default();
         let mut nodes: HashMap<SolvableIdOrRoot<D::SolvableId>, NodeIndex> = HashMap::default();
         let mut excluded_nodes: HashMap<StringId, NodeIndex> = HashMap::default();
+        let mut requires_edges = HashSet::new();
 
         let root_node = Self::add_node(&mut graph, &mut nodes, SolvableIdOrRoot::root());
         let unresolved_node = graph.add_node(ConflictNode::UnresolvedDependency);
@@ -187,7 +188,11 @@ impl Conflict {
                     );
                 }
                 Clause::Learnt(..) => unreachable!(),
-                &Clause::Requires(package_id, _condition, version_set_id) => {
+                &Clause::Requires(package_id, condition, version_set_id) => {
+                    let requirement = ConditionalRequirement {
+                        condition: condition.map(|id| state.disjunctions[id]._condition),
+                        requirement: version_set_id,
+                    };
                     // The requiring solvable(s). With the shared requires
                     // encoding the clause's parent is a gate variable; expand it
                     // to the real requirers reconstructed above. A direct
@@ -206,6 +211,11 @@ impl Conflict {
                     });
 
                     for parent in parents {
+                        // DNF branches encode the same conditional requirement
+                        // in separate clauses; the graph retains it only once.
+                        if !requires_edges.insert((parent, requirement)) {
+                            continue;
+                        }
                         let package_node = Self::add_node(&mut graph, &mut nodes, parent);
                         if candidates.is_empty() {
                             tracing::trace!(
@@ -214,7 +224,7 @@ impl Conflict {
                             graph.add_edge(
                                 package_node,
                                 unresolved_node,
-                                ConflictEdge::Requires(version_set_id),
+                                ConflictEdge::Requires(requirement),
                             );
                         } else {
                             for &candidate_id in candidates {
@@ -225,7 +235,7 @@ impl Conflict {
                                 graph.add_edge(
                                     package_node,
                                     candidate_node,
-                                    ConflictEdge::Requires(version_set_id),
+                                    ConflictEdge::Requires(requirement),
                                 );
                             }
                         }
@@ -417,13 +427,18 @@ impl Conflict {
             Some(unresolved_node)
         };
 
-        // Sanity check: all nodes are reachable from root
+        // A versioned condition can mention a complement candidate only to
+        // rule it out. It has no incoming requirement and is not an option
+        // the user requested. Keep only the explanation reachable from root.
         let mut visited_nodes = HashSet::new();
         let mut bfs = Bfs::new(&graph, root_node);
         while let Some(nx) = bfs.next(&graph) {
             visited_nodes.insert(nx);
         }
-        assert_eq!(graph.node_count(), visited_nodes.len());
+        let unresolved_node = unresolved_node.filter(|node| visited_nodes.contains(node));
+        // The root and unresolved node were allocated first, so retaining
+        // them does not change their indices when later nodes are removed.
+        graph.retain_nodes(|_, node| visited_nodes.contains(&node));
 
         ConflictGraph {
             graph,
@@ -470,11 +485,10 @@ impl Conflict {
         solver: &'a Solver<D, RT>,
     ) -> DisplayUnsat<'a, D> {
         let graph = self.graph(solver);
-        DisplayUnsat::new(
-            graph,
-            solver.provider(),
-            solver.state.unconditional_root_requirements.clone(),
-        )
+        let implications = solver
+            .async_runtime
+            .block_on(Implications::new(&graph, solver.provider()));
+        DisplayUnsat::new(graph, solver.provider(), implications)
     }
 }
 
@@ -526,21 +540,21 @@ impl<S> ConflictNode<S> {
 #[derive(Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ConflictEdge<S = SolvableId> {
     /// The target node is a candidate for the dependency specified by the
-    /// [`Requirement`]
-    Requires(Requirement),
+    /// [`ConditionalRequirement`], enforced only when its condition holds.
+    Requires(ConditionalRequirement),
     /// The target node is involved in a conflict, caused by `ConflictCause`
     Conflict(ConflictCause<S>),
 }
 
 impl<S> ConflictEdge<S> {
-    fn try_requires(self) -> Option<Requirement> {
+    fn try_requires(self) -> Option<ConditionalRequirement> {
         match self {
             ConflictEdge::Requires(match_spec_id) => Some(match_spec_id),
             ConflictEdge::Conflict(_) => None,
         }
     }
 
-    fn requires(self) -> Requirement {
+    fn requires(self) -> ConditionalRequirement {
         match self {
             ConflictEdge::Requires(match_spec_id) => match_spec_id,
             ConflictEdge::Conflict(_) => panic!("expected requires edge, found conflict"),
@@ -779,12 +793,12 @@ impl<S: SolverId> ConflictGraph<S> {
 
     /// When the only problem of every candidate in `group` is requirements
     /// that have no candidates, the sorted names of the packages those
-    /// requirements are on.
+    /// requirements are on, together with their activating conditions.
     fn missing_package_names(
         &self,
         interner: &impl Interner<SolvableId = S>,
         group: &[(NodeIndex, S)],
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<(String, Option<ConditionId>)>> {
         let unresolved_node = self.unresolved_node?;
         let mut names = Vec::new();
         for &(node, _) in group {
@@ -795,11 +809,17 @@ impl<S: SolverId> ConflictGraph<S> {
                 if edge.target() != unresolved_node {
                     return None;
                 }
-                names.extend(requirement.version_sets(interner).map(|version_set| {
-                    interner
-                        .display_name(interner.version_set_name(version_set))
-                        .to_string()
-                }));
+                names.extend(
+                    requirement
+                        .requirement
+                        .version_sets(interner)
+                        .map(|version_set| {
+                            let name = interner
+                                .display_name(interner.version_set_name(version_set))
+                                .to_string();
+                            (name, requirement.condition)
+                        }),
+                );
             }
         }
         names.sort();
@@ -810,9 +830,9 @@ impl<S: SolverId> ConflictGraph<S> {
     fn get_installable_set(&self) -> HashSet<NodeIndex> {
         let mut installable = HashSet::new();
 
-        // Definition: a package is installable if it does not have any outgoing
-        // conflicting edges and if each of its dependencies has at least one
-        // installable option.
+        // A package is installable if it is not ruled out by a lock or global
+        // constraint, has no outgoing conflicts, and each dependency has at
+        // least one installable option.
 
         // Algorithm: propagate installability bottom-up
         let mut dfs = DfsPostOrder::new(&self.graph, self.root_node);
@@ -822,12 +842,21 @@ impl<S: SolverId> ConflictGraph<S> {
                 continue;
             }
 
-            // Determine any incoming "exclude" edges to the node. This would indicate that
-            // the node is disabled for external reasons.
+            // Locks and root constraints apply regardless of which other
+            // candidates are installed; ordinary incoming conflicts do not.
             let excluding_edges = self
                 .graph
                 .edges_directed(nx, Direction::Incoming)
-                .any(|e| matches!(e.weight(), ConflictEdge::Conflict(ConflictCause::Excluded)));
+                .any(|edge| match edge.weight() {
+                    ConflictEdge::Conflict(ConflictCause::Excluded | ConflictCause::Locked(_)) => {
+                        true
+                    }
+                    ConflictEdge::Conflict(ConflictCause::Constrains(_)) => {
+                        edge.source() == self.root_node
+                    }
+                    ConflictEdge::Requires(_)
+                    | ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) => false,
+                });
             if excluding_edges {
                 // Nodes with incoming disabling edges aren't installable
                 continue;
@@ -1032,19 +1061,17 @@ pub struct DisplayUnsat<'i, I: Interner> {
     /// Solvables whose group displays the same as another group of the
     /// conflict, so their lines need the detailed display.
     ambiguous: HashSet<I::SolvableId>,
-    /// The root requirements every solution must satisfy, which can rule out
-    /// all candidates of a requirement on the same package.
-    unconditional_root_requirements: Vec<VersionSetId>,
+    implications: Implications<I::NameId>,
     /// The graph node of each solvable in the conflict.
     node_of: HashMap<I::SolvableId, NodeIndex>,
     interner: &'i I,
 }
 
 impl<'i, I: Interner> DisplayUnsat<'i, I> {
-    pub(crate) fn new(
+    fn new(
         graph: ConflictGraph<I::SolvableId>,
         interner: &'i I,
-        unconditional_root_requirements: Vec<VersionSetId>,
+        implications: Implications<I::NameId>,
     ) -> Self {
         let merged_candidates = graph.simplify(interner);
         let installable_set = graph.get_installable_set();
@@ -1124,7 +1151,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             installable_set,
             missing_set,
             ambiguous,
-            unconditional_root_requirements,
+            implications,
             node_of,
             interner,
         }
@@ -1139,7 +1166,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         f: &mut Formatter<'_>,
         indent: &str,
         top_level: bool,
-        requirements: &[Requirement],
+        requirements: &[ConditionalRequirement],
     ) -> fmt::Result {
         let Some(&first) = requirements.first() else {
             return Ok(());
@@ -1147,6 +1174,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         let mut req = first.display(self.interner).to_string();
         if requirements.len() > 1 {
             let names = first
+                .requirement
                 .version_sets(self.interner)
                 .map(|version_set| {
                     self.interner
@@ -1160,19 +1188,10 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                 requirements.len() - 1
             );
         }
-        // A requested requirement on the same package rules out any candidate
-        // outside of it, so name it as the one to change.
-        let compatible = self
-            .requested_alongside(first)
-            .map(|requested| format!(" that are compatible with the requested {requested}"))
-            .unwrap_or_default();
         if top_level {
-            writeln!(f, "{indent}No candidates were found for {req}{compatible}.")
+            writeln!(f, "{indent}No candidates were found for {req}.")
         } else {
-            writeln!(
-                f,
-                "{indent}{req}, for which no candidates were found{compatible}."
-            )
+            writeln!(f, "{indent}{req}, for which no candidates were found.")
         }
     }
 
@@ -1184,7 +1203,7 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
     fn merged_missing_requirements(
         &self,
         group: &[I::SolvableId],
-    ) -> Option<Vec<Vec<Requirement>>> {
+    ) -> Option<Vec<Vec<ConditionalRequirement>>> {
         let unresolved_node = self.graph.unresolved_node?;
         let mut per_candidate = Vec::new();
         for solvable_id in group {
@@ -1203,9 +1222,10 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             return None;
         }
 
-        let mut by_names: Vec<(Vec<String>, Vec<Requirement>)> = Vec::new();
+        let mut by_names: Vec<(Vec<String>, Vec<ConditionalRequirement>)> = Vec::new();
         for requirement in per_candidate.into_iter().flatten().unique() {
             let names: Vec<String> = requirement
+                .requirement
                 .version_sets(self.interner)
                 .map(|version_set| {
                     self.interner
@@ -1215,7 +1235,9 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                 .sorted()
                 .dedup()
                 .collect();
-            match by_names.iter_mut().find(|(existing, _)| *existing == names) {
+            match by_names.iter_mut().find(|(existing, requirements)| {
+                *existing == names && requirements[0].condition == requirement.condition
+            }) {
                 Some((_, requirements)) => requirements.push(requirement),
                 None => by_names.push((names, vec![requirement])),
             }
@@ -1234,32 +1256,6 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                 })
                 .collect(),
         )
-    }
-
-    /// The unconditional root requirements, other than `requirement`, on a
-    /// package that `requirement` is on, displayed and joined with "and".
-    /// Providers often load only the records that match those requirements,
-    /// so they are what to change when `requirement` has no candidates.
-    fn requested_alongside(&self, requirement: Requirement) -> Option<String> {
-        let own: Vec<VersionSetId> = requirement.version_sets(self.interner).collect();
-        let names: HashSet<I::NameId> = own
-            .iter()
-            .map(|&version_set| self.interner.version_set_name(version_set))
-            .collect();
-        let requested: Vec<String> = self
-            .unconditional_root_requirements
-            .iter()
-            .filter(|version_set| {
-                !own.contains(version_set)
-                    && names.contains(&self.interner.version_set_name(**version_set))
-            })
-            .map(|&version_set| {
-                Requirement::Single(version_set)
-                    .display(self.interner)
-                    .to_string()
-            })
-            .collect();
-        (!requested.is_empty()).then(|| requested.join(" and "))
     }
 
     /// The group that `solvable_id` is printed in.
@@ -1352,10 +1348,11 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
     /// requirements that, by the clauses in the conflict graph, leave none of
     /// its candidates installable. Requirements that cannot be installed
     /// whatever else is requested, such as ones ruled out by a lock, are left
-    /// out.
+    /// out. Conditional requirements participate only when the selected
+    /// requests imply their activating conditions.
     fn fmt_requested_conflicts(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let graph = &self.graph.graph;
-        let requested: Vec<Requirement> = graph
+        let requested: Vec<ConditionalRequirement> = graph
             .edges(self.graph.root_node)
             .collect::<Vec<_>>()
             .into_iter()
@@ -1363,11 +1360,11 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             .filter_map(|e| e.weight().try_requires())
             .unique()
             .collect();
-        let implications = Implications::new(&self.graph, self.interner);
+        let implications = &self.implications;
 
         let mut conflicts: Vec<RequestedConflict> = Vec::new();
         for &blamed in &requested {
-            let Some(options) = implications.options.get(&blamed) else {
+            let Some(options) = implications.options.get(&blamed.requirement) else {
                 continue;
             };
             if options
@@ -1376,17 +1373,15 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
             {
                 continue;
             }
-            let ruled_out = |specs: &[Requirement]| {
-                implications
-                    .ruled_out_given(specs)
-                    .is_some_and(|ruled_out| {
-                        options
-                            .iter()
-                            .all(|candidate| ruled_out.contains(candidate))
-                    })
+            let ruled_out = |specs: &[ConditionalRequirement]| {
+                let selected: Vec<_> = specs.iter().copied().chain([blamed]).collect();
+                implications.ruled_out_given(&selected).is_none()
             };
             let mut others: Vec<_> = requested.iter().copied().filter(|&r| r != blamed).collect();
-            if ruled_out(&[]) || !ruled_out(&others) {
+            if ruled_out(&[])
+                || implications.ruled_out_given(&others).is_none()
+                || !ruled_out(&others)
+            {
                 continue;
             }
             // Drop every requirement that is not needed to rule out the
@@ -1457,10 +1452,10 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
         top_level_indent: bool,
     ) -> fmt::Result {
         pub enum DisplayOp {
-            Requirement(Requirement, Vec<EdgeIndex>),
+            Requirement(ConditionalRequirement, Vec<EdgeIndex>),
             /// Requirements on the same packages that have no candidates,
             /// one from each of the merged candidates that require them.
-            MissingRequirements(Vec<Requirement>),
+            MissingRequirements(Vec<ConditionalRequirement>),
             Candidate(NodeIndex),
             /// A `constrains` of the candidate node on the version set.
             Constraint(NodeIndex, VersionSetId, ConstraintLine),
@@ -1573,17 +1568,20 @@ impl<'i, I: Interner> DisplayUnsat<'i, I> {
                     } else if missing {
                         self.fmt_missing(f, &indent, top_level, &[requirement])?;
                     } else if installable {
-                        // Package can be installed (only mentioned for top-level requirements)
-                        if top_level {
-                            writeln!(
-                                f,
-                                "{indent}{req} can be installed with any of the following options:"
-                            )?;
+                        let description = if edges.iter().any(|&edge| {
+                            let (_, target) = graph
+                                .edge_endpoints(edge)
+                                .expect("requirement edges belong to the conflict graph");
+                            is_listed(&target) && !installable_nodes.contains(&target)
+                        }) {
+                            "has the following options"
                         } else {
-                            writeln!(
-                                f,
-                                "{indent}{req}, which can be installed with any of the following options:"
-                            )?;
+                            "can be installed with any of the following options"
+                        };
+                        if top_level {
+                            writeln!(f, "{indent}{req} {description}:")?;
+                        } else {
+                            writeln!(f, "{indent}{req}, which {description}:")?;
                         }
 
                         // List every option, not only the installable ones:
@@ -1848,13 +1846,13 @@ fn reported_above<S: SolverId>(
 /// A requested requirement that cannot be installed, with a smallest set of
 /// other requested requirements that rules out all of its candidates.
 struct RequestedConflict {
-    blamed: Requirement,
-    ruled_out_by: Vec<Requirement>,
+    blamed: ConditionalRequirement,
+    ruled_out_by: Vec<ConditionalRequirement>,
 }
 
 impl RequestedConflict {
     /// Every requirement the conflict involves, in a fixed order.
-    fn involved(&self) -> Vec<Requirement> {
+    fn involved(&self) -> Vec<ConditionalRequirement> {
         let mut involved = self.ruled_out_by.clone();
         involved.push(self.blamed);
         involved.sort();
@@ -1891,7 +1889,10 @@ struct Implications<N> {
     /// The package of a requirement whose alternatives all have the same name.
     requirement_names: HashMap<Requirement, N>,
     /// The requirements of each candidate.
-    requires: HashMap<Candidate, Vec<Requirement>>,
+    requires: HashMap<Candidate, Vec<ConditionalRequirement>>,
+    /// The condition expressions and their matching candidates in this graph.
+    conditions: HashMap<ConditionId, Condition>,
+    condition_matches: HashMap<VersionSetId, HashSet<Candidate>>,
     /// The candidates each candidate rules out with a `constrains`, one list
     /// per constrained version set.
     constrains: HashMap<Candidate, Vec<Vec<Candidate>>>,
@@ -1904,9 +1905,12 @@ struct Implications<N> {
 }
 
 impl<N: SolverId> Implications<N> {
-    fn new<I: Interner<NameId = N>>(graph: &ConflictGraph<I::SolvableId>, interner: &I) -> Self {
+    async fn new<I: DependencyProvider<NameId = N>>(
+        graph: &ConflictGraph<I::SolvableId>,
+        interner: &I,
+    ) -> Self {
         let mut options: HashMap<Requirement, Vec<Candidate>> = HashMap::default();
-        let mut requires: HashMap<Candidate, Vec<Requirement>> = HashMap::default();
+        let mut requires: HashMap<Candidate, Vec<ConditionalRequirement>> = HashMap::default();
         let mut constrains: HashMap<Candidate, HashMap<VersionSetId, Vec<Candidate>>> =
             HashMap::default();
         let mut single_instance_names = HashSet::new();
@@ -1921,7 +1925,7 @@ impl<N: SolverId> Implications<N> {
             match *e.weight() {
                 ConflictEdge::Requires(requirement) => {
                     // A requirement without candidates keeps an empty list.
-                    let targets = options.entry(requirement).or_default();
+                    let targets = options.entry(requirement.requirement).or_default();
                     if let Some(target) = candidate(e.target())
                         && !targets.contains(&target)
                     {
@@ -1985,10 +1989,63 @@ impl<N: SolverId> Implications<N> {
                 }
             })
             .collect();
+        let mut conditions = HashMap::default();
+        let mut condition_matches = HashMap::default();
+        let mut pending: Vec<_> = graph
+            .graph
+            .edge_weights()
+            .filter_map(|edge| {
+                edge.try_requires()
+                    .and_then(|requirement| requirement.condition)
+            })
+            .collect();
+        while let Some(id) = pending.pop() {
+            if conditions.contains_key(&id) {
+                continue;
+            }
+            let condition = interner.resolve_condition(id);
+            match condition {
+                Condition::Requirement(version_set) => {
+                    // Filter only known graph candidates: formatting must not
+                    // fetch packages from inactive branches of a condition.
+                    let package = interner.version_set_name(version_set);
+                    let solvables: Vec<_> = graph
+                        .graph
+                        .node_weights()
+                        .filter_map(|node| node.solvable())
+                        .filter(|&solvable| interner.solvable_name(solvable) == package)
+                        .collect();
+                    let matching: HashSet<_> = interner
+                        .filter_candidates(&solvables, version_set, false)
+                        .await
+                        .into_iter()
+                        .collect();
+                    condition_matches.insert(
+                        version_set,
+                        graph
+                            .graph
+                            .node_indices()
+                            .filter(|&node| {
+                                graph.graph[node]
+                                    .solvable()
+                                    .is_some_and(|solvable| matching.contains(&solvable))
+                            })
+                            .map(Candidate)
+                            .collect(),
+                    );
+                }
+                Condition::Binary(LogicalOperator::And | LogicalOperator::Or, left, right) => {
+                    pending.extend([left, right]);
+                }
+            }
+            conditions.insert(id, condition);
+        }
         Self {
             options,
             requirement_names,
             requires,
+            conditions,
+            condition_matches,
             constrains: constrains
                 .into_iter()
                 .map(|(candidate, by_version_set)| {
@@ -2003,17 +2060,37 @@ impl<N: SolverId> Implications<N> {
 
     /// The candidates that cannot be installed when all of `specs` are, or
     /// `None` when `specs` cannot be installed together.
-    fn ruled_out_given(&self, specs: &[Requirement]) -> Option<HashSet<Candidate>> {
+    fn ruled_out_given(&self, specs: &[ConditionalRequirement]) -> Option<HashSet<Candidate>> {
         let mut ruled_out = self.always_ruled_out.clone();
+        let mut installed_from: Vec<HashSet<Candidate>> = Vec::new();
         loop {
+            for from in &mut installed_from {
+                from.retain(|candidate| !ruled_out.contains(candidate));
+            }
             let mut memo = HashMap::default();
-            let installed_from: Vec<_> = specs
+            let implied: Vec<_> = specs
                 .iter()
+                .filter(|spec| self.condition_holds(spec.condition, &installed_from, None))
                 .flat_map(|&spec| {
-                    self.implied(spec, &ruled_out, &mut memo, &mut Vec::new())
-                        .into_values()
+                    self.implied(
+                        spec.requirement,
+                        &ruled_out,
+                        &installed_from,
+                        &mut memo,
+                        &mut Vec::new(),
+                    )
+                    .into_values()
                 })
                 .collect();
+            // Facts remain valid as more conditions activate. Keep earlier,
+            // possibly stronger candidate sets as well as newly implied ones.
+            let mut changed = false;
+            for from in implied {
+                if !installed_from.contains(&from) {
+                    installed_from.push(from);
+                    changed = true;
+                }
+            }
             if installed_from.iter().any(HashSet::is_empty) {
                 return None;
             }
@@ -2024,7 +2101,7 @@ impl<N: SolverId> Implications<N> {
                 .filter(|candidate| !ruled_out.contains(candidate))
                 .filter(|&candidate| self.is_ruled_out(candidate, &ruled_out, &installed_from))
                 .collect();
-            if newly_ruled_out.is_empty() {
+            if newly_ruled_out.is_empty() && !changed {
                 return Some(ruled_out);
             }
             ruled_out.extend(newly_ruled_out);
@@ -2041,6 +2118,35 @@ impl<N: SolverId> Implications<N> {
             .collect()
     }
 
+    /// A condition must hold for every remaining alternative in a required
+    /// set, not just one possible installation. `candidate` additionally
+    /// assumes that candidate is installed while exploring its dependencies.
+    fn condition_holds(
+        &self,
+        condition: Option<ConditionId>,
+        installed_from: &[HashSet<Candidate>],
+        candidate: Option<Candidate>,
+    ) -> bool {
+        let Some(condition) = condition else {
+            return true;
+        };
+        match self.conditions[&condition] {
+            Condition::Requirement(version_set) => {
+                let matching = &self.condition_matches[&version_set];
+                candidate.is_some_and(|candidate| matching.contains(&candidate))
+                    || installed_from.iter().any(|from| from.is_subset(matching))
+            }
+            Condition::Binary(LogicalOperator::And, left, right) => {
+                self.condition_holds(Some(left), installed_from, candidate)
+                    && self.condition_holds(Some(right), installed_from, candidate)
+            }
+            Condition::Binary(LogicalOperator::Or, left, right) => {
+                self.condition_holds(Some(left), installed_from, candidate)
+                    || self.condition_holds(Some(right), installed_from, candidate)
+            }
+        }
+    }
+
     fn is_ruled_out(
         &self,
         candidate: Candidate,
@@ -2049,9 +2155,10 @@ impl<N: SolverId> Implications<N> {
     ) -> bool {
         // A requirement without an installable candidate.
         let unsatisfiable_requirement = self.requires.get(&candidate).is_some_and(|requirements| {
-            requirements
-                .iter()
-                .any(|&requirement| self.viable(requirement, ruled_out).is_empty())
+            requirements.iter().any(|&requirement| {
+                self.condition_holds(requirement.condition, installed_from, Some(candidate))
+                    && self.viable(requirement.requirement, ruled_out).is_empty()
+            })
         });
         // Another version of the same package is installed.
         let other_version_installed =
@@ -2085,6 +2192,7 @@ impl<N: SolverId> Implications<N> {
         &self,
         requirement: Requirement,
         ruled_out: &HashSet<Candidate>,
+        installed_from: &[HashSet<Candidate>],
         memo: &mut HashMap<Requirement, HashMap<ImpliedRequirement<N>, HashSet<Candidate>>>,
         visiting: &mut Vec<Requirement>,
     ) -> HashMap<ImpliedRequirement<N>, HashSet<Candidate>> {
@@ -2111,7 +2219,16 @@ impl<N: SolverId> Implications<N> {
         for candidate in candidates {
             let mut of_candidate: HashMap<_, HashSet<_>> = HashMap::default();
             for &required in self.requires.get(&candidate).into_iter().flatten() {
-                for (key, options) in self.implied(required, ruled_out, memo, visiting) {
+                if !self.condition_holds(required.condition, installed_from, Some(candidate)) {
+                    continue;
+                }
+                for (key, options) in self.implied(
+                    required.requirement,
+                    ruled_out,
+                    installed_from,
+                    memo,
+                    visiting,
+                ) {
                     of_candidate.entry(key).or_default().extend(options);
                 }
             }
