@@ -5,22 +5,22 @@ expression: error
 The following packages are incompatible because they require conflicting versions of gcc_impl and protobuf
 ├─ pyarrow * can be installed with any of the following options:
 │  └─ pyarrow 1 would require
-│     └─ protobuf >=2, <3, which can be installed with any of the following options:
+│     └─ (A) protobuf >=2, <3, which can be installed with any of the following options:
 │        └─ protobuf 2
 ├─ gcc * can be installed with any of the following options:
 │  ├─ gcc 16 would require
-│  │  └─ gcc_impl >=16, <17, which can be installed with any of the following options:
+│  │  └─ (B) gcc_impl >=16, <17, which can be installed with any of the following options:
 │  │     └─ gcc_impl 16
 │  └─ gcc 15 would require
-│     └─ gcc_impl >=15, <16, which can be installed with any of the following options:
+│     └─ (C) gcc_impl >=15, <16, which can be installed with any of the following options:
 │        └─ gcc_impl 15
 └─ pytorch * cannot be installed because there are no viable options:
    ├─ pytorch 2 would require
    │  └─ triton *, which cannot be installed because there are no viable options:
    │     └─ triton 1 would constrain
-   │        └─ gcc_impl >=0, <15, which conflicts with gcc_impl 15 | 16 reported above
+   │        └─ gcc_impl >=0, <15, which conflicts with gcc_impl 16 (B) and gcc_impl 15 (C)
    └─ pytorch 1 would require
       └─ protobuf >=1, <2, which cannot be installed because there are no viable options:
-         └─ protobuf 1, which conflicts with protobuf 2 reported above.
+         └─ protobuf 1, which conflicts with protobuf >=2, <3 (A)
 The conflict comes from these requested packages:
 └─ pytorch * conflicts with pyarrow * and gcc *

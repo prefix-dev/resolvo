@@ -7,8 +7,8 @@ The following packages are incompatible because they require conflicting version
    ├─ a 2 would require
    │  └─ b *, which cannot be installed because there are no viable options:
    │     └─ b 4 would require
-   │        ├─ a *, which cannot be installed (as reported above)
+   │        ├─ (A) a *, which cannot be installed (as reported above)
    │        └─ c *, which cannot be installed because there are no viable options:
    │           └─ c 4 would constrain
-   │              └─ a >=0, <1, which conflicts with a 2 reported above
+   │              └─ a >=0, <1, which conflicts with a 2 (A)
    └─ b 4 (as reported above)

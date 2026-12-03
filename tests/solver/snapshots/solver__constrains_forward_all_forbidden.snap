@@ -5,6 +5,6 @@ expression: error
 The following packages are incompatible because they require conflicting versions of b
 └─ a * cannot be installed because there are no viable options:
    └─ a 1 would require
-      ├─ b *, which can be installed with any of the following options:
+      ├─ (A) b *, which can be installed with any of the following options:
       │  └─ b 1 | 2
-      └─ and constrain b >=100, <200, which conflicts with b 1 | 2 reported above
+      └─ and constrain b >=100, <200, which conflicts with b 1 | 2 (A)

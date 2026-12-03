@@ -3,14 +3,14 @@ source: tests/solver.rs
 expression: error
 ---
 The following packages are incompatible because they require conflicting versions of a
-└─ a * cannot be installed because there are no viable options:
+└─ (A) a * cannot be installed because there are no viable options:
    └─ a 1 | 2 would require
       └─ b *, which cannot be installed because there are no viable options:
          ├─ b 2 would require
          │  └─ c >=2, <3, which cannot be installed because there are no viable options:
          │     └─ c 2 would constrain
-         │        └─ a >=3, <4, which conflicts with a 1 | 2 reported above
+         │        └─ a >=3, <4, which conflicts with a 1 | 2 (A)
          └─ b 1 would require
             └─ c >=1, <2, which cannot be installed because there are no viable options:
                └─ c 1 would constrain
-                  └─ a >=3, <4, which conflicts with a 1 | 2 reported above
+                  └─ a >=3, <4, which conflicts with a 1 | 2 (A)

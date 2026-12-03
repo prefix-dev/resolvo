@@ -34,13 +34,15 @@ Resolvo implements a fast package resolution algorithm based on CDCL SAT solving
 If resolvo is unable to find a solution it outputs a human-readable error message:
 
 ```
-The following packages are incompatible
-├─ bluesky-widgets >=0, <100 can be installed with any of the following options:
-│  └─ bluesky-widgets 42 would require
-│     └─ suitcase-utils >=0, <54, which can be installed with any of the following options:
-│        └─ suitcase-utils 53
-└─ suitcase-utils >=54, <100 cannot be installed because there are no viable options:
-   └─ suitcase-utils 54, which conflicts with the versions reported above.
+The following packages are incompatible because they require conflicting versions of suitcase-utils
+├─ (A) suitcase-utils >=54, <100 can be installed with any of the following options:
+│  └─ suitcase-utils 54
+└─ bluesky-widgets >=0, <100 cannot be installed because there are no viable options:
+   └─ bluesky-widgets 42 would require
+      └─ suitcase-utils >=0, <54, which cannot be installed because there are no viable options:
+         └─ suitcase-utils 53, which conflicts with suitcase-utils >=54, <100 (A)
+The conflict comes from these requested packages:
+└─ bluesky-widgets >=0, <100 conflicts with suitcase-utils >=54, <100
 ```
 
 Resolvo provides a generic interface which allows integrating the solver with a variety of package managers. For instance resolvo is used in [rattler](https://github.com/mamba-org/rattler) and [pixi](https://github.com/prefix-dev/pixi) to solve packages from the conda ecosystem.
