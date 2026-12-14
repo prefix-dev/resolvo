@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1](https://github.com/prefix-dev/resolvo/compare/resolvo-v0.13.0...resolvo-v0.13.1) - 2026-12-14
+
+### Fixed
+
+- group candidates by solvable name for forbid clauses ([#368](https://github.com/prefix-dev/resolvo/pull/368))
+
+### Other
+
+- bump serde_json from 1.0.154 to 1.0.157 ([#365](https://github.com/prefix-dev/resolvo/pull/365))
+- bump ahash from 0.8.15 to 0.8.17 ([#364](https://github.com/prefix-dev/resolvo/pull/364))
+- bump rand from 0.10.4 to 0.10.5 ([#366](https://github.com/prefix-dev/resolvo/pull/366))
+- bump console from 0.16.6 to 0.16.8 ([#362](https://github.com/prefix-dev/resolvo/pull/362))
+- bump serde from 1.0.229 to 1.0.230 ([#363](https://github.com/prefix-dev/resolvo/pull/363))
+- *(ci)* bump zgosalvez/github-actions-ensure-sha-pinned-actions ([#361](https://github.com/prefix-dev/resolvo/pull/361))
+- adaptively encode transitive dependencies ([#359](https://github.com/prefix-dev/resolvo/pull/359))
+- *(ci)* bump MarcoIeni/release-plz-action from 0.5.148 to 0.5.149 ([#358](https://github.com/prefix-dev/resolvo/pull/358))
+
 ## [0.13.0](https://github.com/prefix-dev/resolvo/compare/resolvo-v0.12.2...resolvo-v0.13.0) - 2026-12-03
 
 ### Added
