@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2](https://github.com/prefix-dev/resolvo/compare/resolvo-v0.13.1...resolvo-v0.13.2) - 2026-12-14
+
+### Added
+
+- expose the solver cache ([#371](https://github.com/prefix-dev/resolvo/pull/371))
+
+### Fixed
+
+- ignore constraints that exclude their own solvable ([#367](https://github.com/prefix-dev/resolvo/pull/367))
+
+### Other
+
+- point to the sudoku example for usage ([#370](https://github.com/prefix-dev/resolvo/pull/370))
+
 ## [0.13.1](https://github.com/prefix-dev/resolvo/compare/resolvo-v0.13.0...resolvo-v0.13.1) - 2026-12-14
 
 ### Fixed
