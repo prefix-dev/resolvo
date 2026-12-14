@@ -87,10 +87,9 @@ pub(crate) struct Encoder<'a, 'cache, D: DependencyProvider> {
     /// Stores for which packages and solvables we want to add forbid clauses.
     pending_forbid_clauses: IndexMap<D::NameId, Vec<VariableId>, ahash::RandomState>,
 
-    /// Tracks which variables have already been added to
-    /// `pending_forbid_clauses` to avoid accumulating millions of duplicate
-    /// entries. A variable belongs to exactly one package, so deduplicating
-    /// globally is safe.
+    /// Tracks variables already considered for `pending_forbid_clauses`.
+    /// A variable belongs to exactly one package, so deduplicating globally
+    /// before looking up its name is safe.
     forbid_seen: IndexedSet<VariableId>,
 
     /// Requirements whose candidates this encoder registered as forbid targets.
@@ -495,24 +494,21 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             .insert(requirement.requirement)
         {
             for (&candidates, variables) in candidates.iter().zip(version_set_variables.iter()) {
-                let Some(&first_solvable) = candidates.first() else {
-                    continue;
-                };
-                let name_id = self.cache.provider().solvable_name(first_solvable);
-                debug_assert!(
-                    candidates.iter().all(|&solvable| self
-                        .cache
-                        .provider()
-                        .solvable_name(solvable)
-                        == name_id),
-                    "all candidates in a version set must have the same package name"
-                );
-                if self.state.allow_multiple_names.contains(name_id) {
-                    continue;
-                }
-                let pending = self.pending_forbid_clauses.entry(name_id).or_default();
-                for &variable_id in variables {
-                    if self.forbid_seen.insert(variable_id) {
+                // Most lists share one name, but different packages can provide
+                // the same capability. Reuse the bucket only while the name matches.
+                let mut last_name = None;
+                let mut pending = None;
+                for (&solvable, &variable_id) in candidates.iter().zip(variables) {
+                    if !self.forbid_seen.insert(variable_id) {
+                        continue;
+                    }
+                    let name_id = self.cache.provider().solvable_name(solvable);
+                    if last_name != Some(name_id) {
+                        last_name = Some(name_id);
+                        pending = (!self.state.allow_multiple_names.contains(name_id))
+                            .then(|| self.pending_forbid_clauses.entry(name_id).or_default());
+                    }
+                    if let Some(pending) = &mut pending {
                         pending.push(variable_id);
                     }
                 }

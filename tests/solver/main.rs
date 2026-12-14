@@ -1369,6 +1369,26 @@ fn test_snapshot() {
     assert_snapshot!(solve_for_snapshot(snapshot_provider, &[menu_req], &[]));
 }
 
+/// Two packages providing the same capability can be installed together.
+#[test]
+fn test_mixed_package_names_in_one_version_set() {
+    let provider = BundleBoxProvider::from_packages(&[("a", 1, vec![]), ("b", 1, vec![])]);
+    let a = provider.package_name("a");
+    let b = provider.solvable_id("b", 1);
+    let mut snapshot = provider.into_snapshot();
+    // Package b also provides a.
+    let package = snapshot.packages.get_mut(a).expect("missing package a");
+    package.solvables.push(b);
+
+    let mut provider = snapshot.provider();
+    let requirements =
+        ["*", "a=1", "b=1"].map(|matcher| provider.add_package_requirement(a, matcher).into());
+    assert_snapshot!(solve_for_snapshot(provider, &requirements, &[]), @r###"
+    a=1
+    b=1
+    "###);
+}
+
 /// The snapshot's *highest-index* version set must remain resolvable through a
 /// [`resolvo::snapshot::SnapshotProvider`]. The provider used to route any
 /// index `>= Mapping::max()` to the additional version sets added via
