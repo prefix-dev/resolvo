@@ -466,6 +466,17 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
         self.cache.provider()
     }
 
+    /// Returns the cache of candidates and dependencies this solver fetched
+    /// from its [`DependencyProvider`].
+    ///
+    /// The cache persists across calls to [`Solver::solve`]. After a solve it
+    /// holds the dependencies of every solvable in the solution, so callers
+    /// can walk the solution, for example to compute an installation order,
+    /// without requesting the same information from the provider again.
+    pub fn cache(&self) -> &SolverCache<D> {
+        &self.cache
+    }
+
     /// Returns the number of clauses in the solver after solving.
     pub fn clause_count(&self) -> usize {
         self.state.clauses.kinds.len()
