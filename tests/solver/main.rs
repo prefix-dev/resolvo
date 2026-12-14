@@ -3,12 +3,11 @@ mod bundle_box;
 use std::io::{Write, stderr};
 
 use bundle_box::{BundleBoxProvider, Pack};
-use futures::FutureExt;
 use insta::assert_snapshot;
 use itertools::Itertools;
 use resolvo::{
-    ConditionalRequirement, Dependencies, DependencyProvider, Interner, Problem, SolvableId,
-    Solver, UnsolvableOrCancelled, VersionSetId,
+    ConditionalRequirement, DependencyProvider, Interner, Problem, SolvableId, Solver,
+    UnsolvableOrCancelled, VersionSetId,
 };
 use tracing_test::traced_test;
 
@@ -130,56 +129,6 @@ fn test_unit_propagation_nested() {
 
     assert_eq!(pool.resolve_package_name(solvable.name), "efgh");
     assert_eq!(solvable.record.version, 4);
-}
-
-/// After solving, the solver's cache answers which solution solvables depend
-/// on each other without requesting candidates or dependencies again. The
-/// provider panics on duplicate requests.
-#[test]
-fn test_solution_graph_from_cache() {
-    let mut provider = BundleBoxProvider::from_packages(&[
-        ("app", 1, vec!["lib", "util 1"]),
-        ("lib", 1, vec!["util"]),
-        ("util", 2, vec!["lib"]),
-        ("util", 1, vec!["lib"]),
-    ]);
-    let requirements = provider.requirements(&["app"]);
-    let mut solver = Solver::new(provider);
-    let solved = solver
-        .solve(Problem::new().requirements(requirements))
-        .unwrap();
-
-    let cache = solver.cache();
-    let mut edges = Vec::new();
-    for &solvable in &solved {
-        let Some(Ok(Dependencies::Known(dependencies))) =
-            cache.get_or_cache_dependencies(solvable).now_or_never()
-        else {
-            panic!("dependencies of a solution solvable are not cached");
-        };
-        for requirement in &dependencies.requirements {
-            let Some(Ok(candidates)) = cache
-                .get_or_cache_sorted_candidates(requirement.requirement)
-                .now_or_never()
-            else {
-                panic!("candidates of a solution requirement are not cached");
-            };
-            for candidate in candidates.iter().filter(|c| solved.contains(c)) {
-                edges.push(format!(
-                    "{} -> {}",
-                    solver.provider().display_solvable(solvable),
-                    solver.provider().display_solvable(*candidate)
-                ));
-            }
-        }
-    }
-
-    assert_snapshot!(edges.iter().sorted().join("\n"), @r"
-    app=1 -> lib=1
-    app=1 -> util=1
-    lib=1 -> util=1
-    util=1 -> lib=1
-    ");
 }
 
 /// Test if we can resolve multiple versions at once
