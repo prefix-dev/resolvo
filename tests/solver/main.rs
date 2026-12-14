@@ -1471,8 +1471,11 @@ fn test_union_empty_requirements() {
 
 #[test]
 fn test_root_constraints() {
-    let mut provider =
-        BundleBoxProvider::from_packages(&[("icons", 1, vec![]), ("union", 1, vec!["icons"])]);
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("icons", 1, vec![]),
+        ("union", 1, vec!["icons"]),
+        ("union", 2, vec!["icons"]),
+    ]);
 
     let requirements = provider.requirements(&["union"]);
     let constraints = provider.version_sets(&["union 5"]);

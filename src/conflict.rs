@@ -2705,9 +2705,11 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
             }
             self.fmt_graph(f, &top_level_conflicts, true)?;
 
-            // Conflicts caused by locked dependencies. Every `Lock` clause
-            // produces its own root edge, one per forbidden candidate, so the
-            // lines are deduplicated by the solvable that is locked.
+            // Conflicts caused by root constraints and locked dependencies. The
+            // root has one edge per forbidden candidate, so constraint lines
+            // are deduplicated by version set and lock lines by the solvable
+            // that is locked.
+            let mut reported_constraints = HashSet::new();
             let mut reported_locked = HashSet::new();
             let mut lines = Vec::new();
             for e in self.graph.graph.edges(self.graph.root_node) {
@@ -2719,6 +2721,9 @@ impl<I: Interner> fmt::Display for DisplayUnsat<'_, I> {
                 // The only possible conflict at the root level is a Locked conflict
                 match conflict {
                     &ConflictCause::Constrains(version_set_id) => {
+                        if !reported_constraints.insert(version_set_id) {
+                            continue;
+                        }
                         lines.push(format!(
                             "the constraint {name} {version_set} cannot be fulfilled",
                             name = self

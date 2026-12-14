@@ -4,5 +4,5 @@ expression: "solve_for_snapshot(provider, &requirements, &constraints)"
 ---
 The following packages are incompatible because they require conflicting versions of union
 └─ union * cannot be installed because there are no viable options:
-   └─ union 1
+   └─ union 1 | 2
 └─ the constraint union >=5, <6 cannot be fulfilled
