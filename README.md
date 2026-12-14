@@ -57,6 +57,14 @@ Originally resolvo started out as a port/fork of [libsolv](https://github.com/op
 * Resolvo optionally provides an async interface to allow concurrent metadata fetching.
 * However, Libsolv is more extensive and supports more complex queries.
 
+## Usage
+
+To use resolvo, implement the [`DependencyProvider`](https://docs.rs/resolvo/latest/resolvo/trait.DependencyProvider.html) and [`Interner`](https://docs.rs/resolvo/latest/resolvo/trait.Interner.html) traits for your package metadata, then pass the provider to a [`Solver`](https://docs.rs/resolvo/latest/resolvo/struct.Solver.html). [`examples/sudoku.rs`](./examples/sudoku.rs) contains a complete, commented implementation that models sudoku cells as packages and digits as versions:
+
+```shell
+cargo run --example sudoku -- "53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79"
+```
+
 ## C++ bindings
 
 Resolvo ships C++ bindings (see [`cpp/`](./cpp)). A runnable example that solves sudoku puzzles with the solver lives in [`cpp/examples`](./cpp/examples). With [Pixi](https://pixi.sh) you can build and run it from the repository root:

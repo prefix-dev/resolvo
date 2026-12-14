@@ -7,6 +7,13 @@
 //! libsolv is, however, very low level C, so if you are looking for an
 //! introduction to CDCL, you are encouraged to look at the paper instead or to
 //! keep reading through this codebase and its comments.
+//!
+//! # Usage
+//!
+//! Implement [`DependencyProvider`] and [`Interner`] for your package
+//! metadata, then pass the provider to a [`Solver`]. For a complete, commented
+//! implementation, see the
+//! [sudoku example](https://github.com/prefix-dev/resolvo/blob/main/examples/sudoku.rs).
 
 #![deny(missing_docs)]
 #![deny(unnameable_types)]
