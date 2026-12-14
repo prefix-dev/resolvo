@@ -3059,6 +3059,41 @@ fn test_constrains_multiple_parents() {
     "###);
 }
 
+/// A constraint that excludes the solvable declaring it does not apply to that
+/// solvable. a=1 constrains a to [2,100), which excludes a=1 itself.
+#[test]
+fn test_constrains_self_is_ignored() {
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("a", 1.into(), &[], &["a 2..100"]);
+
+    let requirements = provider.requirements(&["a"]);
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new().requirements(requirements);
+    let solved = solver.solve(problem).unwrap();
+    let result = transaction_to_string(solver.provider(), &solved);
+    assert_snapshot!(result, @"a=1");
+}
+
+/// Every version of a excludes all versions of a, itself included, with enough
+/// candidates for the shared encoding. a=5 is tried first but cannot be
+/// installed, so the solver must fall back to a=4, which constrains itself in
+/// the same way.
+#[test]
+fn test_constrains_self_is_ignored_shared_encoding() {
+    let mut provider = BundleBoxProvider::new();
+    provider.add_package("a", 5.into(), &["missing"], &["a 100..200"]);
+    for v in 1..=4u32 {
+        provider.add_package("a", v.into(), &[], &["a 100..200"]);
+    }
+
+    let requirements = provider.requirements(&["a"]);
+    let mut solver = Solver::new(provider);
+    let problem = Problem::new().requirements(requirements);
+    let solved = solver.solve(problem).unwrap();
+    let result = transaction_to_string(solver.provider(), &solved);
+    assert_snapshot!(result, @"a=4");
+}
+
 // ============================================================================
 // Decide-queue wake-up scenarios
 // ============================================================================

@@ -839,10 +839,22 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
 
         let variable = self.state.variable_map.intern_solvable_or_root(solvable_id);
 
-        if candidates.len() < CONSTRAINS_AUX_ENCODING_THRESHOLD {
+        // A solvable can match its own constraint, for example an RPM package
+        // that provides and conflicts with the same capability to exclude every
+        // other provider. A constraint never excludes the solvable that declares
+        // it. Such a parent is part of the shared aux variable it would forbid,
+        // so it always uses the pairwise encoding.
+        let constrains_itself = candidates
+            .iter()
+            .any(|&candidate| SolvableIdOrRoot::from(candidate) == solvable_id);
+
+        if candidates.len() < CONSTRAINS_AUX_ENCODING_THRESHOLD || constrains_itself {
             // Pairwise encoding: one (¬parent ∨ ¬candidate) clause per
             // excluded candidate.
             for &forbidden_candidate in candidates {
+                if SolvableIdOrRoot::from(forbidden_candidate) == solvable_id {
+                    continue;
+                }
                 let forbidden_candidate_var =
                     self.state.variable_map.intern_solvable(forbidden_candidate);
                 let (watched_literals, conflict, kind) = WatchedLiterals::constrains(
