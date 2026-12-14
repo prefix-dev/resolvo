@@ -30,8 +30,9 @@ enum Resolution {
 }
 
 impl RandomProblem {
-    fn resolve(&self) -> Resolution {
+    fn resolve(&self, hint_dependencies_available: bool) -> Resolution {
         let mut provider = self.provider();
+        provider.hint_dependencies_available = hint_dependencies_available;
         let requirements = self.root_requirements(&mut provider);
         let mut solver = Solver::new(provider);
         match solver.solve(Problem::new().requirements(requirements)) {
@@ -69,27 +70,29 @@ proptest! {
     #[test]
     fn resolvo_agrees_with_sat_oracle(problem in any::<RandomProblem>()) {
         let mut oracle = SatOracle::new(&problem);
-        match problem.resolve() {
-            Resolution::Solved(solution) => {
-                if let Err(violation) = solution.validate(&problem) {
-                    prop_assert!(false, "invalid solution {:?}: {}", solution, violation);
+        for hint_dependencies_available in [false, true] {
+            match problem.resolve(hint_dependencies_available) {
+                Resolution::Solved(solution) => {
+                    if let Err(violation) = solution.validate(&problem) {
+                        prop_assert!(false, "invalid solution {:?}: {}", solution, violation);
+                    }
+                    prop_assert!(
+                        oracle.accepts(&solution),
+                        "varisat rejects the solution {:?}",
+                        solution
+                    );
                 }
-                prop_assert!(
-                    oracle.accepts(&solution),
-                    "varisat rejects the solution {:?}",
-                    solution
-                );
+                Resolution::Unsolvable(conflict) => {
+                    let found = oracle.find_solution();
+                    prop_assert!(
+                        found.is_none(),
+                        "resolvo reports a conflict but varisat found {:?}:\n{}",
+                        found,
+                        conflict
+                    );
+                }
+                Resolution::Cancelled => prop_assert!(false, "the provider never cancels"),
             }
-            Resolution::Unsolvable(conflict) => {
-                let found = oracle.find_solution();
-                prop_assert!(
-                    found.is_none(),
-                    "resolvo reports a conflict but varisat found {:?}:\n{}",
-                    found,
-                    conflict
-                );
-            }
-            Resolution::Cancelled => prop_assert!(false, "the provider never cancels"),
         }
     }
 }

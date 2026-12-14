@@ -28,7 +28,7 @@ impl DenseIndex for ClauseId {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LearntClauseId(u32);
 
 impl DenseIndex for LearntClauseId {

@@ -3,7 +3,8 @@ use std::{any::Any, collections::VecDeque};
 use super::{SolverState, clause::WatchedLiterals, conditions};
 use crate::{
     Candidates, Condition, ConditionId, ConditionalRequirement, DenseIndex, Dependencies,
-    DependencyProvider, Requirement, SolverCache, StringId, VariableId, VersionSetId,
+    DependencyProvider, HintDependenciesAvailable, Requirement, SolverCache, StringId, VariableId,
+    VersionSetId,
     internal::{id::ClauseId, solver_id::SolvableIdOrRoot},
     solver::{
         conditions::{DeferredConjunct, DeferredRequirement, Disjunction},
@@ -264,6 +265,9 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
         // Queue the initial solvables for processing.
         for solvable_id in solvable_ids {
             self.queue_solvable(solvable_id);
+            if let Some(candidate) = solvable_id.solvable() {
+                self.queue_alternatives(candidate);
+            }
         }
 
         // Queue deferred requirements that just had their condition fire.
@@ -299,6 +303,32 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             .extend_from_slice(&self.conflicting_clauses);
 
         Ok(self.conflicting_clauses)
+    }
+
+    /// Batch reachable alternatives on fallback or repeated conflicts to avoid
+    /// one solve/encode cycle per rejected version. Only registered candidates
+    /// compete for the same slot, and only cheap ones are prefetched.
+    fn queue_alternatives(&mut self, candidate: D::SolvableId) {
+        let name = self.cache.provider().solvable_name(candidate);
+        let Some(package) = self.cache.cached_candidates(name) else {
+            return;
+        };
+        let alternatives = match &package.hint_dependencies_available {
+            HintDependenciesAvailable::None => return,
+            HintDependenciesAvailable::All => &package.candidates,
+            HintDependenciesAvailable::Some(candidates) => candidates,
+        };
+        for &sibling in alternatives {
+            if let Some(variable) = self.state.variable_map.lookup_solvable(sibling)
+                && self
+                    .state
+                    .at_most_one_trackers
+                    .get(&name)
+                    .is_some_and(|tracker| tracker.variables.contains(&variable))
+            {
+                self.queue_solvable(sibling.into());
+            }
+        }
     }
 
     /// Called when the result of a future is available.
@@ -489,38 +519,17 @@ impl<'a, 'cache, D: DependencyProvider> Encoder<'a, 'cache, D> {
             }
         }
 
-        // Queue requesting the dependencies of the candidates as well if they are
-        // cheaply available from the dependency provider.
-        if self
-            .state
-            .fully_queued_requirements
-            .get(requirement.requirement)
-            .is_none()
-        {
-            let mut all_queued = true;
-            for &candidate in candidates.iter().flat_map(|solvables| solvables.iter()) {
-                // Pre-check before `queue_solvable` does the same: skips the
-                // `are_dependencies_available_for` query and the async closure
-                // setup on the hot duplicate path.
-                if self
-                    .state
-                    .clauses_added_for_solvable
-                    .contains(SolvableIdOrRoot::from(candidate))
-                {
-                    continue;
-                }
-                // If the dependencies are already available for the
-                // candidate, queue the candidate for processing.
-                if self.cache.are_dependencies_available_for(candidate) {
-                    self.queue_solvable(candidate.into())
-                } else {
-                    all_queued = false;
-                }
-            }
-            if all_queued {
-                self.state
-                    .fully_queued_requirements
-                    .insert(requirement.requirement, ());
+        // Preload all direct alternatives, but only follow the preferred path
+        // transitively. The clause still contains every matching candidate.
+        let limit = if variable.is_root() { usize::MAX } else { 1 };
+        for &candidate in candidates.iter().flat_map(|group| group.iter()).take(limit) {
+            if !self
+                .state
+                .clauses_added_for_solvable
+                .contains(candidate.into())
+                && self.cache.are_dependencies_available_for(candidate)
+            {
+                self.queue_solvable(candidate.into());
             }
         }
 

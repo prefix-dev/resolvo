@@ -363,6 +363,52 @@ fn test_resolve_favor_without_conflict() {
         "###);
 }
 
+/// The favored transitive version satisfies the request without loading the
+/// dependency graph of an unused alternative, even when both are cheap.
+#[test]
+fn test_prefetch_favored_transitive_candidate() {
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("app", 1, vec!["lib"]),
+        ("lib", 2, vec!["unused"]),
+        ("lib", 1, vec!["dep"]),
+        ("dep", 1, vec![]),
+        ("unused", 1, vec![]),
+    ]);
+    provider.hint_dependencies_available = true;
+    provider.set_favored("lib", 1);
+    let requirements = provider.requirements(&["app"]);
+    let mut solver = Solver::new(provider);
+    let solved = solver
+        .solve(Problem::new().requirements(requirements))
+        .expect("solvable");
+    assert_snapshot!(transaction_to_string(solver.provider(), &solved), @r"
+    app=1
+    dep=1
+    lib=1
+    ");
+    let fetched = solver.provider().requested_package_names();
+    assert_snapshot!(fetched.iter().sorted().join(", "), @"app, dep, lib");
+}
+
+/// The first fallback is itself impossible. Its dependencies must be checked
+/// before accepting a solution, even though they weren't initially prefetched.
+#[test]
+fn test_prefetch_transitive_fallback() {
+    let mut provider = BundleBoxProvider::from_packages(&[
+        ("app", 1, vec!["lib"]),
+        ("lib", 3, vec!["missing"]),
+        ("lib", 2, vec!["missing-too"]),
+        ("lib", 1, vec!["dep"]),
+        ("dep", 1, vec![]),
+    ]);
+    provider.hint_dependencies_available = true;
+    assert_snapshot!(solve_snapshot(provider, &["app"]), @r"
+    app=1
+    dep=1
+    lib=1
+    ");
+}
+
 #[test]
 fn test_resolve_favor_with_conflict() {
     let mut provider = BundleBoxProvider::from_packages(&[
@@ -2261,6 +2307,8 @@ fn test_lazy_conditional_prefetches_forbidden_candidate() {
     // `z 2..3` excludes a single candidate (pairwise `Constrains`), while
     // `w 5..6` excludes four candidates (shared `ConstrainsParent` encoding).
     provider.add_package("gated", 1.into(), &["dep"], &["z 2..3", "w 5..6"]);
+    // Prefetch the forbidden version when the transitive requirement fires.
+    provider.set_favored("gated", 1);
 
     let requirements = provider.requirements(&["c", "a", "trigger"]);
     let mut solver = Solver::new(provider);

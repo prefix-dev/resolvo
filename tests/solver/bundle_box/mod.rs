@@ -96,10 +96,7 @@ pub struct BundleBoxProvider {
     /// always reproduces the same one.
     pub delay_seed: u64,
     delay_counter: Cell<u64>,
-    /// When set, candidates are returned with
-    /// [`HintDependenciesAvailable::All`], which makes the solver prefetch
-    /// (and encode) the dependencies of requirement candidates as soon as the
-    /// requirement itself is encoded.
+    /// Return [`HintDependenciesAvailable::All`] to allow dependency prefetching.
     pub hint_dependencies_available: bool,
 
     // A mapping of packages that we have requested candidates for. This way we can keep track of
