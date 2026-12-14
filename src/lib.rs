@@ -200,15 +200,10 @@ pub struct Candidates<S = SolvableId> {
     /// user.
     pub locked: Option<S>,
 
-    /// A hint to the solver that the dependencies of some of the solvables are
-    /// also directly available. This allows the solver to request the
-    /// dependencies of these solvables immediately. Having the dependency
-    /// information available might make the solver much faster because it
-    /// has more information available up-front which provides the solver with a
-    /// more complete picture of the entire problem space. However, it might
-    /// also be the case that the solver doesnt actually need this
-    /// information to form a solution. In general though, if the
-    /// dependencies can easily be provided one should provide them up-front.
+    /// Candidates whose dependencies are cheap to request. The solver can
+    /// prefetch these dependencies before selecting a candidate. It may defer
+    /// transitive alternatives until a preferred candidate fails or conflicts
+    /// implicate the package repeatedly. The hint does not restrict selection.
     pub hint_dependencies_available: HintDependenciesAvailable<S>,
 
     /// A list of solvables that are available but have been excluded from the

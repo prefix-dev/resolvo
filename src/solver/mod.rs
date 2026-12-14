@@ -7,6 +7,7 @@ use conditions::{
     DeferredRequirement, Disjunction, DisjunctionId, PendingConditionImplications,
     condition_disjunct_holds,
 };
+use conflict_expansion::ConflictExpansion;
 use decision::Decision;
 use decision_tracker::DecisionTracker;
 use encoding::{Encoder, FutureQueueMode};
@@ -36,6 +37,7 @@ mod binary_encoding;
 mod cache;
 pub(crate) mod clause;
 mod conditions;
+mod conflict_expansion;
 mod decide_queue;
 mod decision;
 mod decision_map;
@@ -212,12 +214,6 @@ pub(crate) struct SolverState<D: DependencyProvider> {
     /// candidates.
     requirement_to_sorted_candidates: RequirementMap<RequirementCandidateVariables>,
 
-    /// Requirements whose candidates are all in `clauses_added_for_solvable`,
-    /// which the encoder therefore no longer tries to queue. Other requirements
-    /// are rechecked for every requirer, since the dependencies of a candidate
-    /// can become cheaply available later in the solve.
-    fully_queued_requirements: RequirementMap<()>,
-
     pub(crate) variable_map: VariableMap<D::NameId, D::SolvableId>,
 
     negative_assertions: Vec<(VariableId, ClauseId)>,
@@ -318,7 +314,6 @@ impl<D: DependencyProvider> Default for SolverState<D> {
             clauses: Default::default(),
             watches: Default::default(),
             requirement_to_sorted_candidates: Default::default(),
-            fully_queued_requirements: Default::default(),
             variable_map: Default::default(),
             negative_assertions: Default::default(),
             learnt_clauses: Default::default(),
@@ -638,8 +633,9 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
         self.state.backjump_floor = starting_level + 1;
         let mut new_solvables: Vec<(VariableId, ClauseId)> = Vec::new();
         let mut solvable_ids: Vec<SolvableIdOrRoot<D::SolvableId>> = Vec::new();
+        let mut expansion = ConflictExpansion::new(self.state.learnt_clauses.len());
 
-        loop {
+        'search: loop {
             if level == starting_level {
                 tracing::trace!("Level {starting_level}: Resetting the decision loop");
             } else {
@@ -748,16 +744,29 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             // requires clause that is false without propagation noticing.
             tracing::trace!("Level {}: Resolving dependencies", level);
             let mut resolved = false;
-            let conflict = loop {
+            loop {
                 let step = match self.state.propagate_late_clause(level) {
                     Ok(true) => {
                         resolved = false;
                         self.propagate_and_learn(level)
                     }
-                    Ok(false) if resolved => break None,
+                    Ok(false) if expansion.is_due(self.state.learnt_clauses.len()) => {
+                        // Only interrupt search once late clauses have propagated.
+                        let alternatives = expansion.take_alternatives(&self.state, &self.cache);
+                        resolved = false;
+                        if alternatives.is_empty() {
+                            continue;
+                        }
+                        if self.encode_additional(root_deps, level, &alternatives, Vec::new())? {
+                            self.state.decision_tracker.undo_until(starting_level);
+                            level = starting_level;
+                        }
+                        continue 'search;
+                    }
+                    Ok(false) if resolved => break,
                     Ok(false) => {
                         resolved = true;
-                        self.resolve_dependencies(level)
+                        self.resolve_dependencies(level, &expansion)
                     }
                     Err(clause_id) => {
                         // Propagation reports a clause that becomes false
@@ -767,32 +776,27 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
                         if starting_level == 0 && level > 1 {
                             level = starting_level;
                             self.state.decision_tracker.undo_until(starting_level);
-                            break Some(None);
+                            continue 'search;
                         }
-                        break Some(Some(clause_id));
+                        return self.run_sat_process_unsolvable(
+                            root_solvable,
+                            starting_level,
+                            clause_id,
+                        );
                     }
                 };
                 match step {
                     Ok(new_level) => level = new_level,
                     Err(PropagationError::Conflict(_, _, clause_id)) => {
-                        break Some(Some(clause_id));
+                        return self.run_sat_process_unsolvable(
+                            root_solvable,
+                            starting_level,
+                            clause_id,
+                        );
                     }
                     Err(PropagationError::Cancelled(value)) => {
                         return Err(UnsolvableOrCancelled::Cancelled(value));
                     }
-                }
-            };
-            match conflict {
-                None => {}
-                // Restart.
-                Some(None) => continue,
-                // The run's solvable cannot be installed.
-                Some(Some(clause_id)) => {
-                    return self.run_sat_process_unsolvable(
-                        root_solvable,
-                        starting_level,
-                        clause_id,
-                    );
                 }
             }
             tracing::trace!("Level {}: Done resolving dependencies", level);
@@ -884,37 +888,48 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
                 deferred_to_encode.extend(self.state.drain_fired_deferred(condition));
             }
 
-            #[cfg(feature = "diagnostics")]
-            let encoding_start = std::time::Instant::now();
-            let conflicting_clauses = self.async_runtime.block_on(
-                Encoder::new(
-                    &mut self.state,
-                    &self.cache,
-                    root_deps,
-                    level,
-                    self.future_queue_mode,
-                )
-                .encode_with_deferred(solvable_ids.iter().copied(), deferred_to_encode),
-            )?;
-            #[cfg(feature = "diagnostics")]
-            {
-                self.state.propagation_counters.encoding_duration += encoding_start.elapsed();
-            }
-
-            // Serially process the outputs, to reduce the need for synchronization
-            for &clause_id in &conflicting_clauses {
-                tracing::debug!(
-                    "├─ Added clause {clause} introduces a conflict which invalidates the partial solution",
-                    clause = self.state.clauses.kinds[clause_id.to_index()]
-                        .display(&self.state.variable_map, self.provider())
-                );
-            }
-
-            if let Some(_first_conflicting_clause_id) = conflicting_clauses.into_iter().next() {
+            if self.encode_additional(root_deps, level, &solvable_ids, deferred_to_encode)? {
                 self.state.decision_tracker.undo_until(starting_level);
                 level = starting_level;
             }
         }
+    }
+
+    /// Encode new dependencies, returning whether they invalidate the current trail.
+    fn encode_additional(
+        &mut self,
+        root_deps: &Dependencies,
+        level: u32,
+        solvable_ids: &[SolvableIdOrRoot<D::SolvableId>],
+        deferred_to_encode: Vec<DeferredRequirement<D::SolvableId>>,
+    ) -> Result<bool, UnsolvableOrCancelled> {
+        #[cfg(feature = "diagnostics")]
+        let encoding_start = std::time::Instant::now();
+        let conflicting_clauses = self.async_runtime.block_on(
+            Encoder::new(
+                &mut self.state,
+                &self.cache,
+                root_deps,
+                level,
+                self.future_queue_mode,
+            )
+            .encode_with_deferred(solvable_ids.iter().copied(), deferred_to_encode),
+        )?;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.state.propagation_counters.encoding_duration += encoding_start.elapsed();
+        }
+
+        // Serially process the outputs, to reduce the need for synchronization
+        for &clause_id in &conflicting_clauses {
+            tracing::debug!(
+                "├─ Added clause {clause} introduces a conflict which invalidates the partial solution",
+                clause = self.state.clauses.kinds[clause_id.to_index()]
+                    .display(&self.state.variable_map, self.provider())
+            );
+        }
+
+        Ok(!conflicting_clauses.is_empty())
     }
 
     /// Decides how to terminate the solver algorithm when the given `solvable`
@@ -970,11 +985,17 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
     /// highest possible version for that package, or the favored version if
     /// it was provided by the user, and set its value to true.
     ///
+    /// Pauses when [`ConflictExpansion`] is due so the caller can encode
+    /// alternatives before making further decisions.
     /// Returns the conflicting clause when a conflict occurs at
     /// [`SolverState::backjump_floor`], so the run's solvable cannot be
     /// installed.
-    fn resolve_dependencies(&mut self, mut level: u32) -> Result<u32, PropagationError> {
-        loop {
+    fn resolve_dependencies(
+        &mut self,
+        mut level: u32,
+        expansion: &ConflictExpansion<D::NameId>,
+    ) -> Result<u32, PropagationError> {
+        while !expansion.is_due(self.state.learnt_clauses.len()) {
             // Make a decision. If no decision could be made it means the problem is
             // satisfyable.
             #[cfg(feature = "diagnostics")]
@@ -1015,7 +1036,6 @@ impl<D: DependencyProvider, RT: AsyncRuntime> Solver<D, RT> {
             }
         }
 
-        // We just went through all clauses and there are no choices left to be made
         Ok(level)
     }
 
